@@ -1,0 +1,6 @@
+{
+  "name": "ملاعب",
+  "description": "تطبيق لعرض مباريات كرة القدم حسب اليوم: المباشرة والمنتهية والقادمة مع التفاصيل والإحصائيات.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
