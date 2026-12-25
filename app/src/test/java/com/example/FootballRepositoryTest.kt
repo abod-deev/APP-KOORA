@@ -6706,7 +6706,9 @@ class FootballRepositoryTest {
 
   @Test
   fun `getMatchesForDate forceRefresh failure semantics preserve cache and distinguish true vs false`() = runTest {
-    val today = MatchDay(2026, 12, 25)
+    val fixedToday = MatchDay(2026, 12, 25)
+    val previousDay = fixedToday.plusDays(-1)
+    val previousDayParam = previousDay.toApiDateParam()
     var failNetwork = false
     var score = "1"
     var nowMs = 10_000L
@@ -6714,15 +6716,16 @@ class FootballRepositoryTest {
     val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
       override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
         if (failNetwork) throw IOException("scoreboard unavailable")
+        val isPreviousDay = dates == previousDayParam
         return retrofitRawResponse(
           body = buildScoreboardEvent(
-            eventId = "ev_h2_date",
-            homeScore = score,
+            eventId = if (isPreviousDay) "ev_prev_day" else "ev_h2_date",
+            homeScore = if (isPreviousDay) "4" else score,
             awayScore = "0",
-            state = "in",
-            statusName = "STATUS_FIRST_HALF",
-            displayClock = "25'",
-            clock = 1500.0,
+            state = if (isPreviousDay) "post" else "in",
+            statusName = if (isPreviousDay) "STATUS_FULL_TIME" else "STATUS_FIRST_HALF",
+            displayClock = if (isPreviousDay) "FT" else "25'",
+            clock = if (isPreviousDay) 5400.0 else 1500.0,
             leagueSlug = "eng.1",
             leagueName = "Premier League",
             leagueId = "23",
@@ -6741,37 +6744,62 @@ class FootballRepositoryTest {
         retrofit2.Response.success(EspnStandingsResponse())
     }
 
-    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val repo = FootballRepository(
+      api = FakeEspnSoccerApi(),
+      scores365Api = null,
+      rawApi = rawApi,
+      clock = { nowMs },
+      todayProvider = { fixedToday },
+    )
 
     // 1. Failure without cache returns Result.failure for both forceRefresh=true and false
     failNetwork = true
-    assertTrue(repo.getMatchesForDate(today, forceRefresh = false).isFailure)
-    assertTrue(repo.getMatchesForDate(today, forceRefresh = true).isFailure)
+    assertTrue(repo.getMatchesForDate(fixedToday, forceRefresh = false).isFailure)
+    assertTrue(repo.getMatchesForDate(fixedToday, forceRefresh = true).isFailure)
 
-    // 2. Refresh success populates cache
+    // 2. Refresh success populates both today and previous-day caches without mixing
     failNetwork = false
-    val initial = repo.getMatchesForDate(today, forceRefresh = true).getOrThrow()
-    assertEquals(1, initial.single().homeTeam.score)
+    val initialToday = repo.getMatchesForDate(fixedToday, forceRefresh = true).getOrThrow()
+    assertEquals("ev_h2_date", initialToday.single().id)
+    assertEquals(1, initialToday.single().homeTeam.score)
+
+    val initialPrevious = repo.getMatchesForDate(previousDay, forceRefresh = true).getOrThrow()
+    assertEquals("ev_prev_day", initialPrevious.single().id)
+    assertEquals(4, initialPrevious.single().homeTeam.score)
+
+    assertEquals(listOf("ev_h2_date"), repo.getCachedMatchesForDate(fixedToday)?.map { it.id })
+    assertEquals(listOf("ev_prev_day"), repo.getCachedMatchesForDate(previousDay)?.map { it.id })
 
     // 3. Failure WITH cache: forceRefresh=true MUST return Result.failure and keep cache intact
     failNetwork = true
     nowMs = 120_000L
-    val forcedFailure = repo.getMatchesForDate(today, forceRefresh = true)
+    val forcedFailure = repo.getMatchesForDate(fixedToday, forceRefresh = true)
     assertTrue("forceRefresh=true failure must not fake Result.success(cached)", forcedFailure.isFailure)
-    assertEquals(1, repo.getCachedMatchesForDate(today)?.single()?.homeTeam?.score)
-    assertFalse("cache freshness must not advance on failure", repo.isDateCacheFresh(today, nowMs = nowMs))
+    assertEquals(listOf("ev_h2_date"), repo.getCachedMatchesForDate(fixedToday)?.map { it.id })
+    assertEquals(1, repo.getCachedMatchesForDate(fixedToday)?.single()?.homeTeam?.score)
+    assertFalse("cache freshness for today must not advance on failure", repo.isDateCacheFresh(fixedToday, nowMs = nowMs))
+    assertTrue(
+      "previous-day cache remains isolated and fresh under 30m non-today TTL",
+      repo.isDateCacheFresh(previousDay, nowMs = nowMs),
+    )
+    assertEquals(listOf("ev_prev_day"), repo.getCachedMatchesForDate(previousDay)?.map { it.id })
+    assertEquals(4, repo.getCachedMatchesForDate(previousDay)?.single()?.homeTeam?.score)
 
     // 4. Failure WITH cache: forceRefresh=false keeps fallback-to-cache behavior
-    val fallbackResult = repo.getMatchesForDate(today, forceRefresh = false)
+    val fallbackResult = repo.getMatchesForDate(fixedToday, forceRefresh = false)
     assertTrue("forceRefresh=false should fall back to cached matches", fallbackResult.isSuccess)
+    assertEquals("ev_h2_date", fallbackResult.getOrThrow().single().id)
     assertEquals(1, fallbackResult.getOrThrow().single().homeTeam.score)
 
-    // 5. Subsequent forceRefresh=true recovery updates cache
+    // 5. Subsequent forceRefresh=true recovery updates today cache without affecting previous day
     failNetwork = false
     score = "2"
     nowMs = 130_000L
-    val recovered = repo.getMatchesForDate(today, forceRefresh = true).getOrThrow()
+    val recovered = repo.getMatchesForDate(fixedToday, forceRefresh = true).getOrThrow()
+    assertEquals("ev_h2_date", recovered.single().id)
     assertEquals(2, recovered.single().homeTeam.score)
+    assertEquals(listOf("ev_prev_day"), repo.getCachedMatchesForDate(previousDay)?.map { it.id })
+    assertEquals(4, repo.getCachedMatchesForDate(previousDay)?.single()?.homeTeam?.score)
   }
 
   @Test

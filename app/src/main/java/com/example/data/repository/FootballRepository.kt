@@ -94,6 +94,7 @@ class FootballRepository(
   private val rawApi: EspnSoccerRawApi? =
     if (api === NetworkModule.espnSoccerApi) NetworkModule.espnSoccerRawApi else null,
   private val clock: () -> Long = { System.currentTimeMillis() },
+  private val todayProvider: () -> MatchDay = { MatchDay.today() },
 ) {
   val shouldWarmUpOnLaunch: Boolean
     get() = enableLaunchCacheWarming
@@ -666,7 +667,7 @@ class FootballRepository(
         }
       }!!.matches
       persistedMatches.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
-      if (day == MatchDay.today()) {
+      if (day == todayProvider()) {
         syncLiveSnapshotWithDayMatches(dayMatches = persistedMatches, updatedAtMs = writeNow)
       }
       Result.success(persistedMatches)
@@ -763,7 +764,7 @@ class FootballRepository(
       }!!
       val persistedMatches = persisted.matches
       persistedMatches.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
-      if (day == MatchDay.today() || cachedLiveSnapshotRef.get() != null) {
+      if (day == todayProvider() || cachedLiveSnapshotRef.get() != null) {
         syncLiveSnapshotWithDayMatches(dayMatches = persistedMatches, updatedAtMs = writeNow)
       }
       Result.success(persistedMatches)
@@ -1384,7 +1385,7 @@ class FootballRepository(
     val entry = dateCache[day.toApiDateParam()] ?: return false
     val ageMs = effectiveNow - entry.cachedAtMs
     if (ageMs < 0L) return false
-    return if (day == MatchDay.today()) {
+    return if (day == todayProvider()) {
       val hasActiveOrImminent = entry.matches.any {
         it.status == MatchStatus.LIVE ||
           it.status == MatchStatus.SUSPENDED ||
