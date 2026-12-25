@@ -4997,6 +4997,15 @@ class FootballRepositoryTest {
     val leagueSeasonCalls = java.util.concurrent.atomic.AtomicInteger(0)
     val teamScheduleCalls = java.util.concurrent.atomic.AtomicInteger(0)
     val monthBoardCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val summaryEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val standingsEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val leagueSeasonEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val teamScheduleEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val monthBoardEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val clockCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val trackWave2Clock = java.util.concurrent.atomic.AtomicBoolean(false)
+    val wave2ClockRemaining = java.util.concurrent.atomic.AtomicInteger(5)
+    val wave2ClockBarrier = kotlinx.coroutines.CompletableDeferred<Unit>()
     val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     val summaryResponse = EspnMatchSummaryResponse(
@@ -5065,48 +5074,88 @@ class FootballRepositoryTest {
     val api = object : EspnSoccerApi {
       override suspend fun getScoreboard(league: String, dates: String): EspnScoreboardResponse {
         monthBoardCalls.incrementAndGet()
+        monthBoardEntered.complete(Unit)
         gate.await()
         return boardResponse
       }
 
       override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?): EspnScoreboardResponse {
         leagueSeasonCalls.incrementAndGet()
+        leagueSeasonEntered.complete(Unit)
         gate.await()
         return boardResponse
       }
 
       override suspend fun getMatchSummary(league: String, eventId: String): EspnMatchSummaryResponse {
         summaryCalls.incrementAndGet()
+        summaryEntered.complete(Unit)
         gate.await()
         return summaryResponse
       }
 
       override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?): EspnTeamScheduleResponse {
         teamScheduleCalls.incrementAndGet()
+        teamScheduleEntered.complete(Unit)
         gate.await()
         return teamScheduleResponse
       }
 
       override suspend fun getLeagueStandings(league: String): EspnStandingsResponse {
         standingsCalls.incrementAndGet()
+        standingsEntered.complete(Unit)
         gate.await()
         return standingsResponse
       }
     }
 
-    val repo = FootballRepository(api = api, scores365Api = null, clock = { 10_000L })
+    val repo = FootballRepository(
+      api = api,
+      scores365Api = null,
+      clock = {
+        clockCalls.incrementAndGet()
+        if (trackWave2Clock.get() && wave2ClockRemaining.decrementAndGet() <= 0) {
+          wave2ClockBarrier.complete(Unit)
+        }
+        10_000L
+      },
+    )
     val results = kotlinx.coroutines.coroutineScope {
+      // Wave 1: ensure every endpoint has entered the fake API barrier and registered inFlight state.
       val d1 = async { repo.getMatchDetail("eng.1", "ev_coal_1", forceRefresh = false) }
-      val d2 = async { repo.getMatchDetail("eng.1", "ev_coal_1", forceRefresh = false) }
       val s1 = async { repo.getLeagueStandings("eng.1", forceRefresh = false) }
-      val s2 = async { repo.getLeagueStandings("eng.1", forceRefresh = false) }
       val l1 = async { repo.getLeagueSeasonMatches("eng.1", forceRefresh = false) }
-      val l2 = async { repo.getLeagueSeasonMatches("eng.1", forceRefresh = false) }
       val t1 = async { repo.getTeamSeasonMatches(teamId = "359", hintLeagueSlug = "eng.1", teamName = "Arsenal", forceRefresh = false) }
-      val t2 = async { repo.getTeamSeasonMatches(teamId = "359", hintLeagueSlug = "eng.1", teamName = "Arsenal", forceRefresh = false) }
       val m1 = async { repo.getMatchesForDate(MatchDay(2026, 12, 22), forceRefresh = false) }
+      kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+        kotlinx.coroutines.withTimeout(5_000L) {
+          summaryEntered.await()
+          standingsEntered.await()
+          leagueSeasonEntered.await()
+          teamScheduleEntered.await()
+          monthBoardEntered.await()
+        }
+      }
+
+      // While gate is closed, all 5 first calls are suspended at the barrier.
+      assertEquals(1, summaryCalls.get())
+      assertEquals(1, standingsCalls.get())
+      assertEquals(1, monthBoardCalls.get())
+
+      // Wave 2: wait deterministically until wave-2 callers enter the repository's freshness checks
+      // (s2: 1, l2: 1, t2: 1, m2: 2 clock() reads) before opening the gate.
+      trackWave2Clock.set(true)
+      val d2 = async { repo.getMatchDetail("eng.1", "ev_coal_1", forceRefresh = false) }
+      val s2 = async { repo.getLeagueStandings("eng.1", forceRefresh = false) }
+      val l2 = async { repo.getLeagueSeasonMatches("eng.1", forceRefresh = false) }
+      val t2 = async { repo.getTeamSeasonMatches(teamId = "359", hintLeagueSlug = "eng.1", teamName = "Arsenal", forceRefresh = false) }
       val m2 = async { repo.getMatchesForDate(MatchDay(2026, 12, 22), forceRefresh = false) }
-      kotlinx.coroutines.yield()
+      kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+        kotlinx.coroutines.withTimeout(5_000L) {
+          wave2ClockBarrier.await()
+        }
+      }
+      trackWave2Clock.set(false)
+
       gate.complete(Unit)
       listOf(d1.await(), d2.await(), s1.await(), s2.await(), l1.await(), l2.await(), t1.await(), t2.await(), m1.await(), m2.await())
     }
