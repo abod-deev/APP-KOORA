@@ -5,19 +5,40 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 interface ConnectivityObserver {
   fun isOnline(): Boolean
   fun observeIsOnline(): Flow<Boolean>
 }
 
-class AndroidConnectivityObserver(
+class AndroidConnectivityObserver internal constructor(
   context: Context,
+  private val retryDelaysMs: List<Long>,
+  retryDispatcher: CoroutineDispatcher,
+  private val registerCallbackAction: (ConnectivityManager, ConnectivityManager.NetworkCallback) -> Unit,
+  private val unregisterCallbackAction: (ConnectivityManager, ConnectivityManager.NetworkCallback) -> Unit,
 ) : ConnectivityObserver {
+
+  constructor(context: Context) : this(
+    context = context,
+    retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
+    retryDispatcher = Dispatchers.Default,
+    registerCallbackAction = { cm, cb -> cm.registerDefaultNetworkCallback(cb) },
+    unregisterCallbackAction = { cm, cb -> cm.unregisterNetworkCallback(cb) },
+  )
 
   private val connectivityManager: ConnectivityManager? =
     context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -50,6 +71,9 @@ class AndroidConnectivityObserver(
   private val listeners = LinkedHashSet<(Boolean) -> Unit>()
   private var activeCallback: ConnectivityManager.NetworkCallback? = null
   private var isRegistering = false
+  private var retryJob: Job? = null
+  private var retryGeneration = 0L
+  private val retryScope = CoroutineScope(SupervisorJob() + retryDispatcher)
 
   override fun observeIsOnline(): Flow<Boolean> = callbackFlow {
     val listener: (Boolean) -> Unit = { online -> trySend(online) }
@@ -100,57 +124,151 @@ class AndroidConnectivityObserver(
   }
 
   private fun registerListener(cm: ConnectivityManager, listener: (Boolean) -> Unit) {
-    val callbackToRegister = synchronized(callbackLock) {
+    val shouldAttemptNow = synchronized(callbackLock) {
       listeners.add(listener)
-      if (activeCallback == null && !isRegistering) {
-        isRegistering = true
-        createCallback(cm)
-      } else {
-        null
-      }
+      activeCallback == null && !isRegistering && retryJob == null
     }
-    if (callbackToRegister != null) {
-      val registered = runCatching {
-        cm.registerDefaultNetworkCallback(callbackToRegister)
-        true
-      }.getOrDefault(false)
-      val shouldUnregisterNow = synchronized(callbackLock) {
-        isRegistering = false
-        if (!registered) {
-          false
-        } else if (listeners.isEmpty()) {
-          true
+    if (shouldAttemptNow) {
+      attemptRegistration(cm, activeRetryToken = null)
+    }
+  }
+
+  private fun attemptRegistration(cm: ConnectivityManager, activeRetryToken: Long?): Boolean {
+    val callbackToRegister = synchronized(callbackLock) {
+      if (listeners.isEmpty() || activeCallback != null || isRegistering) {
+        return activeCallback != null
+      }
+      isRegistering = true
+      createCallback(cm)
+    }
+
+    val registered = runCatching {
+      registerCallbackAction(cm, callbackToRegister)
+      true
+    }.getOrDefault(false)
+
+    var shouldUnregisterNow = false
+    var shouldScheduleRetry = false
+    var nextRetryToken = 0L
+    var jobToCancel: Job? = null
+
+    synchronized(callbackLock) {
+      isRegistering = false
+      if (registered) {
+        if (listeners.isEmpty()) {
+          shouldUnregisterNow = true
         } else {
           activeCallback = callbackToRegister
-          false
+          if (activeRetryToken == null || retryGeneration != activeRetryToken) {
+            jobToCancel = retryJob
+          }
+          retryJob = null
+          retryGeneration++
+        }
+      } else {
+        val currentLoopStillActive = activeRetryToken != null && retryGeneration == activeRetryToken
+        if (listeners.isNotEmpty() && activeCallback == null && !currentLoopStillActive && retryJob == null) {
+          shouldScheduleRetry = true
+          retryGeneration++
+          nextRetryToken = retryGeneration
         }
       }
-      if (shouldUnregisterNow) {
-        runCatching { cm.unregisterNetworkCallback(callbackToRegister) }
-      } else if (registered) {
-        dispatch(isOnline())
+    }
+
+    jobToCancel?.cancel()
+    if (shouldUnregisterNow) {
+      runCatching { unregisterCallbackAction(cm, callbackToRegister) }
+      return false
+    }
+    if (registered) {
+      dispatch(isOnline())
+      return true
+    }
+    if (shouldScheduleRetry) {
+      launchRetryLoop(cm, nextRetryToken)
+    }
+    return false
+  }
+
+  private fun launchRetryLoop(cm: ConnectivityManager, token: Long) {
+    if (retryDelaysMs.isEmpty()) return
+    val newJob = retryScope.launch(start = CoroutineStart.LAZY) {
+      var attempt = 0
+      try {
+        while (isActive) {
+          val delayMs = retryDelaysMs[attempt.coerceAtMost(retryDelaysMs.lastIndex)]
+          attempt++
+          delay(delayMs)
+          val shouldContinue = synchronized(callbackLock) {
+            retryGeneration == token && listeners.isNotEmpty() && activeCallback == null
+          }
+          if (!shouldContinue) break
+          if (attemptRegistration(cm, activeRetryToken = token)) {
+            break
+          }
+          val stillWanted = synchronized(callbackLock) {
+            retryGeneration == token && listeners.isNotEmpty() && activeCallback == null
+          }
+          if (!stillWanted) break
+        }
+      } finally {
+        synchronized(callbackLock) {
+          if (retryGeneration == token && retryJob === coroutineContext[Job]) {
+            retryJob = null
+          }
+        }
       }
+    }
+    val cancelImmediately = synchronized(callbackLock) {
+      if (retryGeneration == token && listeners.isNotEmpty() && activeCallback == null && retryJob == null) {
+        retryJob = newJob
+        false
+      } else {
+        true
+      }
+    }
+    if (cancelImmediately) {
+      newJob.cancel()
+    } else {
+      newJob.start()
     }
   }
 
   private fun unregisterListener(cm: ConnectivityManager, listener: (Boolean) -> Unit) {
-    val callbackToUnregister = synchronized(callbackLock) {
+    val callbackToUnregister: ConnectivityManager.NetworkCallback?
+    val jobToCancel: Job?
+    synchronized(callbackLock) {
       listeners.remove(listener)
       if (listeners.isEmpty()) {
-        val cb = activeCallback
+        retryGeneration++
+        jobToCancel = retryJob
+        retryJob = null
+        callbackToUnregister = activeCallback
         activeCallback = null
-        cb
       } else {
-        null
+        jobToCancel = null
+        callbackToUnregister = null
       }
     }
+    jobToCancel?.cancel()
     if (callbackToUnregister != null) {
-      runCatching { cm.unregisterNetworkCallback(callbackToUnregister) }
+      runCatching { unregisterCallbackAction(cm, callbackToUnregister) }
     }
   }
 
   private fun dispatch(online: Boolean) {
     val snapshot = synchronized(callbackLock) { listeners.toList() }
     snapshot.forEach { it(online) }
+  }
+
+  companion object {
+    private val DEFAULT_RETRY_DELAYS_MS = listOf(
+      1_000L,
+      2_000L,
+      4_000L,
+      8_000L,
+      16_000L,
+      30_000L,
+    )
   }
 }

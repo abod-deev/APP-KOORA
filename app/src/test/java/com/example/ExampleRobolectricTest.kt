@@ -156,4 +156,155 @@ class ExampleRobolectricTest {
       assertEquals(baseline, shadowCm.networkCallbacks.size)
     }
   }
+
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  @Test
+  fun `AndroidConnectivityObserver retries failed registration for existing subscribers with backoff and delivers updates without new subscribers`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    val shadowCm = Shadows.shadowOf(cm)
+    val activeNetwork = cm.activeNetwork
+    val capabilities = ShadowNetworkCapabilities.newInstance()
+    val shadowCap = Shadows.shadowOf(capabilities)
+    shadowCap.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    shadowCap.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+    shadowCap.addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    shadowCm.setNetworkCapabilities(activeNetwork, capabilities)
+
+    val baselineCallbacks = shadowCm.networkCallbacks.toSet()
+    val baseline = baselineCallbacks.size
+
+    val registerAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+    val unregisterAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+    val failUntilAttempt = java.util.concurrent.atomic.AtomicInteger(2) // fail attempts #1 and #2, succeed on #3
+    val retryDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+
+    val observer = AndroidConnectivityObserver(
+      context = context,
+      retryDelaysMs = listOf(1_000L, 2_000L, 4_000L),
+      retryDispatcher = retryDispatcher,
+      registerCallbackAction = { mgr, cb ->
+        val attempt = registerAttempts.incrementAndGet()
+        if (attempt <= failUntilAttempt.get()) {
+          throw RuntimeException("simulated transient register failure #$attempt")
+        }
+        mgr.registerDefaultNetworkCallback(cb)
+      },
+      unregisterCallbackAction = { mgr, cb ->
+        unregisterAttempts.incrementAndGet()
+        mgr.unregisterNetworkCallback(cb)
+      },
+    )
+
+    val collectDispatcher = UnconfinedTestDispatcher(testScheduler)
+    val events1 = mutableListOf<Boolean>()
+    val events2 = mutableListOf<Boolean>()
+
+    // 1. Two subscribers attach; attempt #1 fails synchronously and schedules retry (no new callback registered)
+    val job1 = launch(collectDispatcher) { observer.observeIsOnline().collect { events1 += it } }
+    val job2 = launch(collectDispatcher) { observer.observeIsOnline().collect { events2 += it } }
+    assertEquals("While retry is pending, second subscriber must NOT trigger an immediate retry storm", 1, registerAttempts.get())
+    assertEquals("No callback registered after failure", baseline, shadowCm.networkCallbacks.size)
+    assertEquals(listOf(true), events1)
+    assertEquals(listOf(true), events2)
+
+    // 2. Before 1s backoff expires, no retry happens (no tight loop / CPU burn)
+    testScheduler.advanceTimeBy(999L)
+    testScheduler.runCurrent()
+    assertEquals(1, registerAttempts.get())
+
+    // 3. At 1s, automatic retry #2 runs WITHOUT adding any new subscriber (still fails -> backs off to 2s)
+    testScheduler.advanceTimeBy(1L)
+    testScheduler.runCurrent()
+    assertEquals(2, registerAttempts.get())
+    assertEquals(baseline, shadowCm.networkCallbacks.size)
+
+    // 4. Before 2s second backoff expires, no retry happens
+    testScheduler.advanceTimeBy(1_999L)
+    testScheduler.runCurrent()
+    assertEquals(2, registerAttempts.get())
+
+    // 5. At +2s, automatic retry #3 runs WITHOUT adding any new subscriber and SUCCEEDS
+    testScheduler.advanceTimeBy(1L)
+    testScheduler.runCurrent()
+    assertEquals(3, registerAttempts.get())
+    assertEquals("Exactly one shared callback registered after retry succeeds", baseline + 1, shadowCm.networkCallbacks.size)
+
+    // 6. Connectivity updates now flow to all existing subscribers through the shared callback
+    val sharedCallback = (shadowCm.networkCallbacks - baselineCallbacks).single()
+    val offlineCaps = ShadowNetworkCapabilities.newInstance()
+    sharedCallback.onCapabilitiesChanged(activeNetwork!!, offlineCaps)
+    sharedCallback.onCapabilitiesChanged(activeNetwork, capabilities)
+    assertEquals(listOf(true, false, true), events1)
+    assertEquals(listOf(true, false, true), events2)
+
+    // 7. Cancelling all subscribers unregisters immediately without leaving stale callbacks
+    job1.cancel()
+    assertEquals(baseline + 1, shadowCm.networkCallbacks.size)
+    job2.cancel()
+    assertEquals(baseline, shadowCm.networkCallbacks.size)
+    assertEquals(1, unregisterAttempts.get())
+
+    // 8. Re-subscribing across repeated cycles never accumulates callbacks
+    repeat(3) {
+      val sub = launch(collectDispatcher) { observer.observeIsOnline().collect {} }
+      assertEquals(baseline + 1, shadowCm.networkCallbacks.size)
+      sub.cancel()
+      assertEquals(baseline, shadowCm.networkCallbacks.size)
+    }
+    assertEquals(4, unregisterAttempts.get())
+
+    // 9. Cancelling all subscribers while retry is pending stops retries completely
+    val callsBeforeCancelRetry = registerAttempts.get()
+    failUntilAttempt.set(callsBeforeCancelRetry + 10)
+    val tempSub = launch(collectDispatcher) { observer.observeIsOnline().collect {} }
+    assertEquals(callsBeforeCancelRetry + 1, registerAttempts.get())
+    tempSub.cancel()
+    testScheduler.advanceTimeBy(30_000L)
+    testScheduler.runCurrent()
+    assertEquals("No retries may execute after all subscribers cancel", callsBeforeCancelRetry + 1, registerAttempts.get())
+    assertEquals(baseline, shadowCm.networkCallbacks.size)
+  }
+
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  @Test
+  fun `AndroidConnectivityObserver unregisters immediately if all subscribers cancel during in-flight registration`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    val shadowCm = Shadows.shadowOf(cm)
+    val baseline = shadowCm.networkCallbacks.size
+
+    val registeredCallbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
+    val unregisteredCallbacks = mutableListOf<ConnectivityManager.NetworkCallback>()
+    var cancelDuringRegister: (() -> Unit)? = null
+    val retryDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+
+    val observer = AndroidConnectivityObserver(
+      context = context,
+      retryDelaysMs = listOf(1_000L),
+      retryDispatcher = retryDispatcher,
+      registerCallbackAction = { mgr, cb ->
+        registeredCallbacks += cb
+        mgr.registerDefaultNetworkCallback(cb)
+        cancelDuringRegister?.invoke()
+      },
+      unregisterCallbackAction = { mgr, cb ->
+        unregisteredCallbacks += cb
+        mgr.unregisterNetworkCallback(cb)
+      },
+    )
+
+    val inFlightJob = launch(
+      context = UnconfinedTestDispatcher(testScheduler),
+      start = kotlinx.coroutines.CoroutineStart.LAZY,
+    ) {
+      observer.observeIsOnline().collect {}
+    }
+    cancelDuringRegister = { inFlightJob.cancel() }
+    inFlightJob.start()
+
+    assertEquals(1, registeredCallbacks.size)
+    assertEquals("Callback registered during concurrent cancel must be unregistered immediately", 1, unregisteredCallbacks.size)
+    assertEquals(baseline, shadowCm.networkCallbacks.size)
+  }
 }
