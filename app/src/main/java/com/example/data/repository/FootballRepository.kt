@@ -1063,7 +1063,9 @@ class FootballRepository(
           }
           val sortedLive = mergedLive.values.sortedWith(matchComparator)
           val newCachedAtMs = when {
-            current == null || (writeNow - current.cachedAtMs) < 0L -> writeNow
+            current == null -> if (todayFailedCompletely) 0L else writeNow
+            (writeNow - current.cachedAtMs) < 0L -> writeNow
+            todayFailedCompletely -> current.cachedAtMs
             rejectedStale && sortedLive == current.matches -> current.cachedAtMs
             else -> maxOf(current.cachedAtMs, writeNow)
           }
@@ -1074,6 +1076,12 @@ class FootballRepository(
         }!!.matches
 
         persistedLive.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
+        if (todayFailedCompletely && (forceRefresh || getCachedMatchesForDate(referenceToday) == null)) {
+          val todayError = todayAllRes.exceptionOrNull()
+            ?: trackedTodayResults.firstNotNullOfOrNull { it.exceptionOrNull() }
+            ?: IllegalStateException("Today schedule refresh failed")
+          return@runCoalesced Result.failure(todayError)
+        }
         Result.success(
           LiveTodaySyncResult(
             todayMatches = persistedToday,
@@ -1082,6 +1090,9 @@ class FootballRepository(
         )
       } catch (e: Exception) {
         if (e is CancellationException) throw e
+        if (forceRefresh) {
+          return@runCoalesced Result.failure(e)
+        }
         val cachedToday = getCachedMatchesForDate(referenceToday)
         val cachedLive = getCachedLiveMatches()
         if (cachedToday != null && cachedLive != null) {

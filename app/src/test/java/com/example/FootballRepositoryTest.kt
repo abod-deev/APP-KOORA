@@ -6418,4 +6418,289 @@ class FootballRepositoryTest {
       assertFalse("365Scores in-flight map must be cleaned up", repo.hasInFlightScores365Day(dayStr))
     }
   }
+
+  @Test
+  fun `refreshTodayAndLive returns failure when today fails completely even if yesterday succeeds and preserves valid caches`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    var scenario = "initial"
+    var nowMs = 60_000L
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        return when (scenario) {
+          "initial" -> {
+            if (dates == todayParam) {
+              retrofitRawResponse(
+                body = buildScoreboardEvent(
+                  eventId = "ev_today_keep",
+                  homeScore = "1",
+                  awayScore = "0",
+                  state = "in",
+                  statusName = "STATUS_FIRST_HALF",
+                  displayClock = "22'",
+                  clock = 1320.0,
+                  leagueSlug = "eng.1",
+                  leagueName = "Premier League",
+                  leagueId = "23",
+                ),
+                networkCode = 200,
+                networkTs = 60_000L,
+              )
+            } else {
+              retrofitRawResponse(
+                body = buildScoreboardEvent(
+                  eventId = "ev_yest_carry",
+                  homeScore = "2",
+                  awayScore = "1",
+                  state = "in",
+                  statusName = "STATUS_SECOND_HALF",
+                  displayClock = "86'",
+                  clock = 5160.0,
+                  leagueSlug = "esp.1",
+                  leagueName = "LaLiga",
+                  leagueId = "15",
+                ),
+                networkCode = 200,
+                networkTs = 60_000L,
+              )
+            }
+          }
+          else -> {
+            if (dates == todayParam) {
+              throw java.io.IOException("today feed down")
+            } else {
+              retrofitRawResponse(
+                body = buildScoreboardEvent(
+                  eventId = "ev_yest_carry",
+                  homeScore = "3",
+                  awayScore = "1",
+                  state = "in",
+                  statusName = "STATUS_SECOND_HALF",
+                  displayClock = "89'",
+                  clock = 5340.0,
+                  leagueSlug = "esp.1",
+                  leagueName = "LaLiga",
+                  leagueId = "15",
+                ),
+                networkCode = 200,
+                networkTs = 120_000L,
+              )
+            }
+          }
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+
+    val initial = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+    assertEquals(1, initial.todayMatches.single().homeTeam.score)
+    assertEquals(2, initial.liveMatches.size)
+
+    // Advance past TTL: today fails completely (all + tracked), yesterday succeeds
+    scenario = "today_fail_yesterday_ok"
+    nowMs = 120_000L
+    val partialResult = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true)
+    assertTrue("today complete failure must return Result.failure when forceRefresh = true", partialResult.isFailure)
+
+    // Existing valid today cache must be preserved and NOT marked fresh
+    val cachedToday = repo.getCachedMatchesForDate(today)
+    org.junit.Assert.assertNotNull(cachedToday)
+    assertEquals("ev_today_keep", cachedToday!!.single().id)
+    assertEquals(1, cachedToday.single().homeTeam.score)
+    assertFalse("dateCache freshness must not advance on today failure", repo.isDateCacheFresh(today, nowMs = nowMs))
+    assertFalse("live cache freshness must not advance on today failure", repo.isLiveCacheFresh(nowMs = nowMs))
+
+    // Existing live matches must be preserved, and newer yesterday live update safely merged
+    val cachedLiveById = repo.getCachedLiveMatches().orEmpty().associateBy { it.id }
+    assertEquals(1, cachedLiveById["ev_today_keep"]?.homeTeam?.score)
+    assertEquals(3, cachedLiveById["ev_yest_carry"]?.homeTeam?.score)
+
+    // With no prior cache, even forceRefresh = false must NOT fake empty Result.success when today fails
+    val emptyRepo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val emptyRepoResult = emptyRepo.refreshTodayAndLive(referenceToday = today, forceRefresh = false)
+    assertTrue("missing today cache + today failure must return Result.failure", emptyRepoResult.isFailure)
+    assertFalse("live cache freshness must stay false without initial today sync", emptyRepo.isLiveCacheFresh(nowMs = nowMs))
+  }
+
+  @Test
+  fun `refreshTodayAndLive succeeds when today succeeds even if yesterday fails and keeps carryover live match`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    var scenario = "initial"
+    var nowMs = 60_000L
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        return when (scenario) {
+          "initial" -> {
+            if (dates == todayParam) {
+              retrofitRawResponse(
+                body = buildScoreboardEvent(
+                  eventId = "ev_today_ok",
+                  homeScore = "1",
+                  awayScore = "0",
+                  state = "in",
+                  statusName = "STATUS_FIRST_HALF",
+                  displayClock = "30'",
+                  clock = 1800.0,
+                  leagueSlug = "eng.1",
+                  leagueName = "Premier League",
+                  leagueId = "23",
+                ),
+                networkCode = 200,
+                networkTs = 60_000L,
+              )
+            } else {
+              retrofitRawResponse(
+                body = buildScoreboardEvent(
+                  eventId = "ev_yest_keep",
+                  homeScore = "2",
+                  awayScore = "2",
+                  state = "in",
+                  statusName = "STATUS_SECOND_HALF",
+                  displayClock = "87'",
+                  clock = 5220.0,
+                  leagueSlug = "esp.1",
+                  leagueName = "LaLiga",
+                  leagueId = "15",
+                ),
+                networkCode = 200,
+                networkTs = 60_000L,
+              )
+            }
+          }
+          else -> {
+            if (dates == todayParam) {
+              retrofitRawResponse(
+                body = buildScoreboardEvent(
+                  eventId = "ev_today_ok",
+                  homeScore = "2",
+                  awayScore = "0",
+                  state = "in",
+                  statusName = "STATUS_FIRST_HALF",
+                  displayClock = "35'",
+                  clock = 2100.0,
+                  leagueSlug = "eng.1",
+                  leagueName = "Premier League",
+                  leagueId = "23",
+                ),
+                networkCode = 200,
+                networkTs = 95_000L,
+              )
+            } else {
+              throw java.io.IOException("yesterday feed down")
+            }
+          }
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+
+    scenario = "today_ok_yesterday_fail"
+    nowMs = 95_000L
+    val result = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true)
+    assertTrue("today recovery must succeed even when secondary yesterday feed fails", result.isSuccess)
+    val sync = result.getOrThrow()
+    assertEquals(2, sync.todayMatches.single().homeTeam.score)
+    val liveById = sync.liveMatches.associateBy { it.id }
+    assertEquals(2, liveById["ev_today_ok"]?.homeTeam?.score)
+    assertEquals(2, liveById["ev_yest_keep"]?.homeTeam?.score)
+  }
+
+  @Test
+  fun `refreshTodayAndLive returns failure when both today and yesterday fail without clearing valid caches`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    var scenario = "initial"
+    var nowMs = 60_000L
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        if (scenario == "both_fail") {
+          throw java.io.IOException("network completely down")
+        }
+        return if (dates == todayParam) {
+          retrofitRawResponse(
+            body = buildScoreboardEvent(
+              eventId = "ev_today_cached",
+              homeScore = "1",
+              awayScore = "1",
+              state = "in",
+              statusName = "STATUS_FIRST_HALF",
+              displayClock = "40'",
+              clock = 2400.0,
+              leagueSlug = "eng.1",
+              leagueName = "Premier League",
+              leagueId = "23",
+            ),
+            networkCode = 200,
+            networkTs = 60_000L,
+          )
+        } else {
+          retrofitRawResponse(
+            body = buildScoreboardEvent(
+              eventId = "ev_yest_cached",
+              homeScore = "3",
+              awayScore = "2",
+              state = "in",
+              statusName = "STATUS_SECOND_HALF",
+              displayClock = "90'",
+              clock = 5400.0,
+              leagueSlug = "esp.1",
+              leagueName = "LaLiga",
+              leagueId = "15",
+            ),
+            networkCode = 200,
+            networkTs = 60_000L,
+          )
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+
+    scenario = "both_fail"
+    nowMs = 120_000L
+    val result = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true)
+    assertTrue("both feeds failing with forceRefresh = true must return Result.failure", result.isFailure)
+
+    assertEquals(1, repo.getCachedMatchesForDate(today).orEmpty().single().homeTeam.score)
+    val cachedLiveById = repo.getCachedLiveMatches().orEmpty().associateBy { it.id }
+    assertEquals(1, cachedLiveById["ev_today_cached"]?.homeTeam?.score)
+    assertEquals(3, cachedLiveById["ev_yest_cached"]?.homeTeam?.score)
+    assertFalse("dateCache freshness must not advance on full outage", repo.isDateCacheFresh(today, nowMs = nowMs))
+    assertFalse("live cache freshness must not advance on full outage", repo.isLiveCacheFresh(nowMs = nowMs))
+  }
 }

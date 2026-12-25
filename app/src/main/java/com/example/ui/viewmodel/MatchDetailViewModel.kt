@@ -10,13 +10,12 @@ import com.example.domain.model.LineupStatus
 import com.example.domain.model.MatchDetailData
 import com.example.domain.model.MatchItem
 import com.example.domain.model.MatchStatus
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -48,6 +47,9 @@ class MatchDetailViewModel(
 
   private val isActiveForAutoRefresh = MutableStateFlow(true)
   private var pendingReconnectRecovery: Boolean = connectivityObserver?.isOnline() == false
+  private var disconnectGeneration: Long = if (pendingReconnectRecovery) 1L else 0L
+  private var inFlightRecoveryDisconnectGen: Long = -1L
+  private var reconnectDispatchJob: Job? = null
   private var currentAutoRefreshIntervalMs: Long = 0L
   private var lastDetailAttemptAtMs: Long = 0L
   private var loadJob: Job? = null
@@ -118,6 +120,8 @@ class MatchDetailViewModel(
     val wasActive = isActiveForAutoRefresh.value
     isActiveForAutoRefresh.value = active
     if (!active) {
+      reconnectDispatchJob?.cancel()
+      reconnectDispatchJob = null
       autoRefreshJob?.cancel()
       autoRefreshJob = null
       currentAutoRefreshIntervalMs = 0L
@@ -126,61 +130,86 @@ class MatchDetailViewModel(
     if (!wasActive) {
       val online = connectivityObserver?.isOnline() != false
       val recoveringFromOffline = pendingReconnectRecovery && online
-      if (recoveringFromOffline) {
-        pendingReconnectRecovery = false
-      }
       val (match, _) = currentMatchAndLineup()
       if (!isTerminalStatus(match?.status)) {
         startLiveAutoRefresh()
-        if (online) {
+      }
+      if (online) {
+        if (recoveringFromOffline) {
+          attemptReconnectRecovery()
+        } else if (!isTerminalStatus(match?.status)) {
           val successData = (_uiState.value as? MatchDetailUiState.Success)?.data
           val ttl = repository.recommendedDetailTtlMs(successData).coerceAtLeast(25_000L)
           val stale = successData == null || !repository.isMatchDetailFresh(eventId, ttlMs = ttl)
-          val shouldRefresh = (recoveringFromOffline && (_uiState.value is MatchDetailUiState.Error || (_uiState.value is MatchDetailUiState.Loading && loadJob?.isActive != true) || isAutoRefreshEligible())) ||
-            (stale && (_uiState.value is MatchDetailUiState.Error || isAutoRefreshEligible()))
+          val shouldRefresh = stale && (_uiState.value is MatchDetailUiState.Error || isAutoRefreshEligible())
           if (shouldRefresh) {
             loadDetail(
               silent = _uiState.value is MatchDetailUiState.Success,
-              forceRefresh = recoveringFromOffline,
+              forceRefresh = false,
             )
           }
         }
-      } else if (recoveringFromOffline && _uiState.value is MatchDetailUiState.Error) {
-        loadDetail(silent = false, forceRefresh = true)
-      }
-      if (recoveringFromOffline && loadedStandingsSlug != null && _standingsState.value is LeagueStandingsUiState.Error) {
-        loadStandingsIfNeeded(forceRefresh = true)
       }
     }
   }
 
-  @OptIn(FlowPreview::class)
+  private fun attemptReconnectRecovery() {
+    if (!pendingReconnectRecovery) return
+    if (!isActiveForAutoRefresh.value) return
+    if (connectivityObserver?.isOnline() == false) return
+
+    val targetGen = disconnectGeneration
+    if (inFlightRecoveryDisconnectGen == targetGen && loadJob?.isActive == true) {
+      return
+    }
+
+    val (match, _) = currentMatchAndLineup()
+    val state = _uiState.value
+    val terminalLoaded = state is MatchDetailUiState.Success && isTerminalStatus(match?.status)
+    if (!terminalLoaded) {
+      inFlightRecoveryDisconnectGen = targetGen
+      loadDetail(
+        silent = state is MatchDetailUiState.Success,
+        forceRefresh = true,
+        isReconnectRecovery = true,
+      )
+    } else {
+      pendingReconnectRecovery = false
+    }
+
+    if (loadedStandingsSlug != null && _standingsState.value is LeagueStandingsUiState.Error) {
+      loadStandingsIfNeeded(forceRefresh = true)
+    }
+  }
+
   private fun observeConnectivityForRecovery() {
     val observer = connectivityObserver ?: return
     viewModelScope.launch {
       observer.observeIsOnline()
-        .debounce(350L)
+        .distinctUntilChanged()
         .collect { online ->
           if (!online) {
+            reconnectDispatchJob?.cancel()
+            reconnectDispatchJob = null
+            disconnectGeneration += 1L
             pendingReconnectRecovery = true
             return@collect
           }
           if (!pendingReconnectRecovery) return@collect
           if (!isActiveForAutoRefresh.value) return@collect
-          pendingReconnectRecovery = false
-          val successData = (_uiState.value as? MatchDetailUiState.Success)?.data
-          val ttl = repository.recommendedDetailTtlMs(successData).coerceAtLeast(25_000L)
-          val shouldRecoverDetail = _uiState.value is MatchDetailUiState.Error ||
-            (_uiState.value is MatchDetailUiState.Loading && loadJob?.isActive != true) ||
-            (successData != null && isAutoRefreshEligible() && !repository.isMatchDetailFresh(eventId, ttlMs = ttl))
-          if (shouldRecoverDetail) {
-            loadDetail(silent = _uiState.value is MatchDetailUiState.Success, forceRefresh = true)
-          }
-          if (loadedStandingsSlug != null && _standingsState.value is LeagueStandingsUiState.Error) {
-            loadStandingsIfNeeded(forceRefresh = true)
+          reconnectDispatchJob?.cancel()
+          reconnectDispatchJob = viewModelScope.launch {
+            delay(RECONNECT_SETTLE_DELAY_MS)
+            if (isActive && pendingReconnectRecovery && isActiveForAutoRefresh.value && observer.isOnline()) {
+              attemptReconnectRecovery()
+            }
           }
         }
     }
+  }
+
+  companion object {
+    private const val RECONNECT_SETTLE_DELAY_MS = 350L
   }
 
   private fun startLiveAutoRefresh() {
@@ -284,9 +313,11 @@ class MatchDetailViewModel(
     silent: Boolean = false,
     showRefreshingIndicator: Boolean = false,
     forceRefresh: Boolean = false,
+    isReconnectRecovery: Boolean = false,
   ) {
-    if (silent && loadJob?.isActive == true) return
+    if (silent && !isReconnectRecovery && loadJob?.isActive == true) return
     val token = ++loadRequestToken
+    val capturedDisconnectGen = disconnectGeneration
     lastDetailAttemptAtMs = repository.currentTimeMillis()
     loadJob?.cancel()
     loadJob = viewModelScope.launch {
@@ -335,6 +366,12 @@ class MatchDetailViewModel(
           },
         )
         result.onSuccess { detail ->
+          if (pendingReconnectRecovery &&
+            capturedDisconnectGen == disconnectGeneration &&
+            connectivityObserver?.isOnline() != false
+          ) {
+            pendingReconnectRecovery = false
+          }
           if (isTerminalStatus(detail.match.status)) {
             autoRefreshJob?.cancel()
             autoRefreshJob = null
@@ -350,6 +387,9 @@ class MatchDetailViewModel(
         }
       } finally {
         if (loadRequestToken == token) {
+          if (isReconnectRecovery || inFlightRecoveryDisconnectGen == capturedDisconnectGen) {
+            inFlightRecoveryDisconnectGen = -1L
+          }
           val current = _uiState.value
           if (current is MatchDetailUiState.Success && current.isRefreshing) {
             _uiState.value = current.copy(isRefreshing = false)

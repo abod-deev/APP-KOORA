@@ -2586,4 +2586,608 @@ class MalaebViewModelsAndUiLogicTest {
       store.clear()
     }
   }
+
+  private fun testSummaryPayload(
+    eventId: String,
+    homeScore: String,
+    awayScore: String,
+    displayClock: String,
+    clockSeconds: Double,
+  ): EspnMatchSummaryResponse = EspnMatchSummaryResponse(
+    header = EspnSummaryHeaderDto(
+      id = eventId,
+      league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+      competitions = listOf(
+        EspnCompetitionDto(
+          id = eventId,
+          date = "2026-12-24T18:00Z",
+          status = EspnStatusDto(
+            clock = clockSeconds,
+            displayClock = displayClock,
+            type = EspnStatusTypeDto(state = "in", name = "STATUS_FIRST_HALF"),
+          ),
+          competitors = listOf(
+            EspnCompetitorDto(homeAway = "home", score = homeScore, team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+            EspnCompetitorDto(homeAway = "away", score = awayScore, team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+          ),
+        ),
+      ),
+    ),
+  )
+
+  @Test
+  fun `MatchDetailViewModel recovers from sub-350ms foreground disconnect even when LIVE cache is fresh`() = runTest {
+    val onlineFlow = MutableStateFlow(true)
+    val observer = object : ConnectivityObserver {
+      override fun isOnline(): Boolean = onlineFlow.value
+      override fun observeIsOnline(): Flow<Boolean> = onlineFlow
+    }
+    var nowMs = 10_000L
+    var step = 0
+    val summaryCalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) = retrofit2.Response.success(EspnStandingsResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String): retrofit2.Response<EspnMatchSummaryResponse> {
+        summaryCalls.incrementAndGet()
+        val body = if (step == 0) {
+          testSummaryPayload(eventId = eventId, homeScore = "1", awayScore = "0", displayClock = "30'", clockSeconds = 1800.0)
+        } else {
+          testSummaryPayload(eventId = eventId, homeScore = "2", awayScore = "0", displayClock = "42'", clockSeconds = 2520.0)
+        }
+        val req = okhttp3.Request.Builder().url("https://example.com/summary/$eventId").build()
+        val okResp = okhttp3.Response.Builder()
+          .request(req)
+          .protocol(okhttp3.Protocol.HTTP_1_1)
+          .code(200)
+          .message("OK")
+          .receivedResponseAtMillis(nowMs)
+          .networkResponse(
+            okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .receivedResponseAtMillis(nowMs)
+              .build(),
+          ).build()
+        return retrofit2.Response.success(body, okResp)
+      }
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchDetailViewModel(repo, "eng.1", "m_short_fg", observer)
+    store.put("md_short_fg", vm)
+    try {
+      val initial = vm.uiState.first { it is MatchDetailUiState.Success } as MatchDetailUiState.Success
+      assertEquals(1, initial.data.match.homeTeam.score)
+      assertEquals(1, summaryCalls.get())
+
+      // Sub-350ms offline -> online blip while cache is strictly fresh (nowMs = 15_000L < 25s TTL)
+      step = 1
+      nowMs = 15_000L
+      onlineFlow.value = false
+      runCurrent()
+      onlineFlow.value = true
+      runCurrent()
+
+      // Rapid second blip inside settle window must collapse into ONE recovery request
+      onlineFlow.value = false
+      runCurrent()
+      onlineFlow.value = true
+      advanceTimeBy(360L)
+
+      val recovered = vm.uiState.first { state ->
+        state is MatchDetailUiState.Success && state.data.match.homeTeam.score == 2
+      } as MatchDetailUiState.Success
+      assertEquals(2, recovered.data.match.homeTeam.score)
+      assertEquals(42 * 60, recovered.data.match.liveClockSeconds)
+      assertEquals(15_000L, recovered.data.match.clockFetchedAtMs)
+      assertEquals("Coalesced short foreground reconnect must trigger exactly 1 recovery", 2, summaryCalls.get())
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchDetailViewModel keeps pendingReconnectRecovery after slow failure or cancellation and recovers cleanly`() = runTest {
+    val onlineFlow = MutableStateFlow(true)
+    val observer = object : ConnectivityObserver {
+      override fun isOnline(): Boolean = onlineFlow.value
+      override fun observeIsOnline(): Flow<Boolean> = onlineFlow
+    }
+    var nowMs = 10_000L
+    val summaryCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val firstStarted = CompletableDeferred<Unit>()
+    val firstGate = CompletableDeferred<Unit>()
+    val secondStarted = CompletableDeferred<Unit>()
+    val secondGate = CompletableDeferred<Unit>()
+    val thirdStarted = CompletableDeferred<Unit>()
+    val thirdGate = CompletableDeferred<Unit>()
+    val cancelledSecond = CompletableDeferred<Unit>()
+
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) = retrofit2.Response.success(EspnStandingsResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String): retrofit2.Response<EspnMatchSummaryResponse> {
+        val call = summaryCalls.incrementAndGet()
+        when (call) {
+          1 -> {
+            firstStarted.complete(Unit)
+            firstGate.await()
+            throw java.io.IOException("slow initial failure")
+          }
+          2 -> {
+            secondStarted.complete(Unit)
+            try {
+              secondGate.await()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+              cancelledSecond.complete(Unit)
+              throw e
+            }
+            throw java.io.IOException("should be cancelled")
+          }
+          3 -> {
+            thirdStarted.complete(Unit)
+            thirdGate.await()
+            throw java.io.IOException("transient recovery failure")
+          }
+          else -> {
+            val body = testSummaryPayload(eventId = eventId, homeScore = "3", awayScore = "1", displayClock = "70'", clockSeconds = 4200.0)
+            val req = okhttp3.Request.Builder().url("https://example.com/summary/$eventId").build()
+            val okResp = okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .receivedResponseAtMillis(nowMs)
+              .networkResponse(
+                okhttp3.Response.Builder()
+                  .request(req)
+                  .protocol(okhttp3.Protocol.HTTP_1_1)
+                  .code(200)
+                  .message("OK")
+                  .receivedResponseAtMillis(nowMs)
+                  .build(),
+              ).build()
+            return retrofit2.Response.success(body, okResp)
+          }
+        }
+      }
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchDetailViewModel(repo, "eng.1", "m_keep_pending", observer)
+    store.put("md_keep_pending", vm)
+    try {
+      suspend fun awaitStep(label: String, block: suspend () -> Unit) {
+        try {
+          kotlinx.coroutines.withContext(Dispatchers.Default) {
+            kotlinx.coroutines.withTimeout(3_000L) { block() }
+          }
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+          throw AssertionError("Timed out waiting for: $label (state=${vm.uiState.value}, calls=${summaryCalls.get()})", e)
+        }
+      }
+
+      awaitStep("firstStarted") { firstStarted.await() }
+
+      // Disconnect + reconnect while slow request #1 is in flight -> settle fires recovery #2
+      // (cancelling stale request #1), then manual refresh cancels recovery #2 to prove cancellation != success
+      onlineFlow.value = false
+      runCurrent()
+      onlineFlow.value = true
+      firstGate.complete(Unit)
+      advanceTimeBy(360L)
+      runCurrent()
+      awaitStep("secondStarted") { secondStarted.await() }
+      vm.refresh()
+      awaitStep("cancelledSecond") { cancelledSecond.await() }
+      awaitStep("thirdStarted") { thirdStarted.await() }
+      thirdGate.complete(Unit)
+      awaitStep("Error state after third failure") { vm.uiState.first { it is MatchDetailUiState.Error } }
+
+      // pendingReconnectRecovery must STILL be armed without needing another offline toggle!
+      nowMs = 15_000L
+      vm.setActiveForAutoRefresh(false)
+      vm.setActiveForAutoRefresh(true)
+
+      awaitStep("Success(score == 3) after foreground resume") {
+        vm.uiState.first { state ->
+          state is MatchDetailUiState.Success && state.data.match.homeTeam.score == 3
+        }
+      }
+      val recovered = vm.uiState.value as MatchDetailUiState.Success
+      assertEquals(3, recovered.data.match.homeTeam.score)
+      assertEquals(4, summaryCalls.get())
+
+      // Now that recovery SUCCEEDED, foreground re-entry within fresh TTL must NOT re-fetch
+      nowMs = 16_000L
+      vm.setActiveForAutoRefresh(false)
+      vm.setActiveForAutoRefresh(true)
+      runCurrent()
+      assertEquals("pendingReconnectRecovery must clear after success", 4, summaryCalls.get())
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchesViewModel recovers from sub-350ms disconnect and second disconnect inside 1500ms cooldown without regressing score or clock`() = runTest {
+    val todayParam = MatchDay.today().toApiDateParam()
+    var step = 0
+    var nowMs = 20_000L
+    val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val firstRecoveryDone = CompletableDeferred<Unit>()
+    val secondRecoveryDone = CompletableDeferred<Unit>()
+    val onlineFlow = MutableStateFlow(true)
+    val observer = object : ConnectivityObserver {
+      override fun isOnline(): Boolean = onlineFlow.value
+      override fun observeIsOnline(): Flow<Boolean> = onlineFlow
+    }
+
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        if (dates != todayParam) return retrofit2.Response.success(EspnScoreboardResponse())
+        val callNum = todayCalls.incrementAndGet()
+        val (body, metaTs) = when (step) {
+          0 -> scoreboardWithEvent(eventId = "m_cd", homeScore = "2", awayScore = "0", state = "in", statusName = "STATUS_SECOND_HALF", displayClock = "55'", clock = (55 * 60).toDouble()) to 20_000L
+          1 -> scoreboardWithEvent(eventId = "m_cd", homeScore = "2", awayScore = "0", state = "in", statusName = "STATUS_SECOND_HALF", displayClock = "57'", clock = (57 * 60).toDouble()) to 20_500L
+          else -> scoreboardWithEvent(eventId = "m_cd", homeScore = "1", awayScore = "0", state = "in", statusName = "STATUS_FIRST_HALF", displayClock = "40'", clock = (40 * 60).toDouble()) to 10_000L
+        }
+        val req = okhttp3.Request.Builder().url("https://example.com/scoreboard/$dates").build()
+        val okResp = okhttp3.Response.Builder()
+          .request(req)
+          .protocol(okhttp3.Protocol.HTTP_1_1)
+          .code(200)
+          .message("OK")
+          .receivedResponseAtMillis(metaTs)
+          .networkResponse(
+            okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .receivedResponseAtMillis(metaTs)
+              .build(),
+          ).build()
+        if (callNum == 2) firstRecoveryDone.complete(Unit)
+        if (callNum == 3) secondRecoveryDone.complete(Unit)
+        return retrofit2.Response.success(body, okResp)
+      }
+      override suspend fun getMatchSummary(league: String, eventId: String) = retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) = retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, createTestPreferencesRepo(backgroundScope), observer)
+    store.put("home_cd_vm", vm)
+    try {
+      vm.screenState.first { it.uiState is MatchesUiState.Success }
+      assertEquals(1, todayCalls.get())
+
+      // First sub-350ms disconnect -> reconnect
+      step = 1
+      nowMs = 20_500L
+      onlineFlow.value = false
+      runCurrent()
+      onlineFlow.value = true
+      advanceTimeBy(360L)
+      runCurrent()
+      firstRecoveryDone.await()
+
+      val afterFirst = vm.screenState.first { state ->
+        (state.uiState as? MatchesUiState.Success)
+          ?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.liveClockSeconds == 57 * 60
+      }
+      assertEquals(2, todayCalls.get())
+      assertEquals(2, (afterFirst.uiState as MatchesUiState.Success).leagueGroups.flatMap { it.matches }.single().homeTeam.score)
+
+      // Second real disconnect inside 1500ms cooldown returning STALE snapshot (1 @ 40' @ 10_000L)
+      step = 2
+      nowMs = 21_000L
+      onlineFlow.value = false
+      runCurrent()
+      onlineFlow.value = true
+      advanceTimeBy(360L)
+      runCurrent()
+      secondRecoveryDone.await()
+      val settled = vm.screenState.first { state ->
+        (state.uiState as? MatchesUiState.Success)
+          ?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.homeTeam?.score == 2
+      }
+
+      assertEquals("Second real disconnect inside 1500ms cooldown must still recover", 3, todayCalls.get())
+      val afterSecond = settled.uiState as MatchesUiState.Success
+      val match = afterSecond.leagueGroups.flatMap { it.matches }.single()
+      assertEquals("Score must never regress on stale reconnect response", 2, match.homeTeam.score)
+      assertEquals("Live clock must never regress on stale reconnect response", 57 * 60, match.liveClockSeconds)
+      assertEquals("clockFetchedAtMs must remain paired with winning clock source", 20_500L, match.clockFetchedAtMs)
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchesViewModel keeps reconnect recovery pending after failed attempt and clears after success`() = runTest {
+    val todayParam = MatchDay.today().toApiDateParam()
+    var step = 0
+    var nowMs = 10_000L
+    val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val step1Calls = java.util.concurrent.atomic.AtomicInteger(0)
+    val expectedStep1Calls = 2 + (2 * com.example.data.remote.LeagueCatalog.trackedLeagues.size)
+    val failedAttemptDone = CompletableDeferred<Unit>()
+    val onlineFlow = MutableStateFlow(true)
+    val observer = object : ConnectivityObserver {
+      override fun isOnline(): Boolean = onlineFlow.value
+      override fun observeIsOnline(): Flow<Boolean> = onlineFlow
+    }
+
+    val api = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String): EspnScoreboardResponse {
+        if (step == 1) {
+          if (league == "all" && dates == todayParam) {
+            todayCalls.incrementAndGet()
+          }
+          if (step1Calls.incrementAndGet() >= expectedStep1Calls) {
+            failedAttemptDone.complete(Unit)
+          }
+          throw java.io.IOException("transient reconnect failure")
+        }
+        if (dates != todayParam || league != "all") return EspnScoreboardResponse()
+        todayCalls.incrementAndGet()
+        return when (step) {
+          0 -> scoreboardWithEvent(eventId = "m_retry_home", homeScore = "1", awayScore = "0", state = "in", statusName = "STATUS_FIRST_HALF", displayClock = "20'")
+          else -> scoreboardWithEvent(eventId = "m_retry_home", homeScore = "2", awayScore = "0", state = "in", statusName = "STATUS_FIRST_HALF", displayClock = "25'")
+        }
+      }
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+
+    val repo = FootballRepository(api = api, scores365Api = null, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, createTestPreferencesRepo(backgroundScope), observer)
+    store.put("home_retry_vm", vm)
+    try {
+      suspend fun awaitHome(label: String, block: suspend () -> Unit) {
+        try {
+          kotlinx.coroutines.withContext(Dispatchers.Default) {
+            kotlinx.coroutines.withTimeout(3_000L) { block() }
+          }
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+          throw AssertionError("Timed out waiting for: $label (state=${vm.screenState.value.uiState}, calls=${todayCalls.get()})", e)
+        }
+      }
+
+      awaitHome("initial Success") { vm.screenState.first { it.uiState is MatchesUiState.Success } }
+      assertEquals(1, todayCalls.get())
+
+      // Disconnect -> reconnect, first recovery fails
+      step = 1
+      nowMs = 11_000L
+      onlineFlow.value = false
+      runCurrent()
+      onlineFlow.value = true
+      advanceTimeBy(360L)
+      runCurrent()
+      awaitHome("failedAttemptDone") { failedAttemptDone.await() }
+      awaitHome("failed attempt job settled") {
+        while (vm.isReconnectRecoveryInFlight()) {
+          kotlinx.coroutines.yield()
+        }
+      }
+      assertEquals(2, todayCalls.get())
+      assertTrue("Recovery flag must remain pending after failed attempt", vm.isReconnectRecoveryPending())
+      // Cached data must remain intact
+      assertEquals(1, (vm.screenState.value.uiState as MatchesUiState.Success).leagueGroups.flatMap { it.matches }.single().homeTeam.score)
+
+      // Next foreground resume while online and fresh TTL must STILL retry because previous recovery failed
+      step = 2
+      nowMs = 12_000L
+      vm.setForegroundActive(false)
+      vm.setForegroundActive(true)
+
+      awaitHome("recovered score == 2") {
+        vm.screenState.first { state ->
+          (state.uiState as? MatchesUiState.Success)
+            ?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.homeTeam?.score == 2
+        }
+      }
+      val recovered = vm.screenState.value
+      assertEquals(2, (recovered.uiState as MatchesUiState.Success).leagueGroups.flatMap { it.matches }.single().homeTeam.score)
+      assertEquals(3, todayCalls.get())
+      assertFalse("Recovery flag must clear after success", vm.isReconnectRecoveryPending())
+
+      // After recovery succeeded, another foreground resume within fresh TTL must NOT re-fetch
+      nowMs = 13_000L
+      vm.setForegroundActive(false)
+      vm.setForegroundActive(true)
+      runCurrent()
+      assertEquals("Recovery flag must clear after success", 3, todayCalls.get())
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchesViewModel keeps reconnect recovery pending when today fails and yesterday succeeds then clears on real today recovery`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    var step = 0
+    var nowMs = 10_000L
+    val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val step1TodayAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+    val expectedStep1TodayAttempts = 1 + com.example.data.remote.LeagueCatalog.trackedLeagues.size
+    val step1TodayDone = CompletableDeferred<Unit>()
+    val step1YesterdayDone = CompletableDeferred<Unit>()
+    val onlineFlow = MutableStateFlow(true)
+    val observer = object : ConnectivityObserver {
+      override fun isOnline(): Boolean = onlineFlow.value
+      override fun observeIsOnline(): Flow<Boolean> = onlineFlow
+    }
+
+    val api = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String): EspnScoreboardResponse {
+        val isToday = dates == todayParam
+        if (isToday && league == "all") {
+          todayCalls.incrementAndGet()
+        }
+        return when (step) {
+          0 -> {
+            if (isToday && league == "all") {
+              scoreboardWithEvent(
+                eventId = "m_today_partial",
+                homeScore = "1",
+                awayScore = "0",
+                state = "in",
+                statusName = "STATUS_FIRST_HALF",
+                displayClock = "18'",
+              )
+            } else {
+              EspnScoreboardResponse()
+            }
+          }
+          1 -> {
+            if (isToday) {
+              if (step1TodayAttempts.incrementAndGet() >= expectedStep1TodayAttempts) {
+                step1TodayDone.complete(Unit)
+              }
+              throw java.io.IOException("today feed down during reconnect")
+            } else {
+              if (league == "all") {
+                step1YesterdayDone.complete(Unit)
+              }
+              scoreboardWithEvent(
+                eventId = "m_yest_live",
+                homeScore = "2",
+                awayScore = "1",
+                state = "in",
+                statusName = "STATUS_SECOND_HALF",
+                displayClock = "85'",
+              )
+            }
+          }
+          else -> {
+            if (isToday && league == "all") {
+              scoreboardWithEvent(
+                eventId = "m_today_partial",
+                homeScore = "2",
+                awayScore = "0",
+                state = "in",
+                statusName = "STATUS_FIRST_HALF",
+                displayClock = "24'",
+              )
+            } else if (!isToday) {
+              // Secondary yesterday feed failing must not block real today recovery
+              throw java.io.IOException("yesterday down during today recovery")
+            } else {
+              EspnScoreboardResponse()
+            }
+          }
+        }
+      }
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+
+    val repo = FootballRepository(api = api, scores365Api = null, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, createTestPreferencesRepo(backgroundScope), observer)
+    store.put("home_partial_recovery_vm", vm)
+    try {
+      suspend fun awaitHome(label: String, block: suspend () -> Unit) {
+        try {
+          kotlinx.coroutines.withContext(Dispatchers.Default) {
+            kotlinx.coroutines.withTimeout(3_000L) { block() }
+          }
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+          throw AssertionError("Timed out waiting for: $label (state=${vm.screenState.value.uiState}, calls=${todayCalls.get()})", e)
+        }
+      }
+
+      awaitHome("initial Success") { vm.screenState.first { it.uiState is MatchesUiState.Success } }
+      assertEquals(1, todayCalls.get())
+
+      // Disconnect -> reconnect: today fails completely while yesterday succeeds
+      step = 1
+      nowMs = 11_000L
+      onlineFlow.value = false
+      runCurrent()
+      onlineFlow.value = true
+      advanceTimeBy(360L)
+      runCurrent()
+      awaitHome("step1TodayDone") { step1TodayDone.await() }
+      awaitHome("step1YesterdayDone") { step1YesterdayDone.await() }
+      awaitHome("partial attempt settled") {
+        while (vm.isReconnectRecoveryInFlight()) {
+          kotlinx.coroutines.yield()
+        }
+      }
+      assertEquals(2, todayCalls.get())
+      assertTrue("Recovery flag must remain pending when only yesterday succeeded", vm.isReconnectRecoveryPending())
+      val cachedTodayMatch = (vm.screenState.value.uiState as MatchesUiState.Success)
+        .leagueGroups.flatMap { it.matches }.firstOrNull { it.id == "m_today_partial" }
+      assertEquals(1, cachedTodayMatch?.homeTeam?.score)
+
+      // Retry succeeds when today succeeds even while secondary yesterday feed fails
+      step = 2
+      nowMs = 12_000L
+      vm.setForegroundActive(false)
+      vm.setForegroundActive(true)
+      awaitHome("today recovered score == 2") {
+        vm.screenState.first { state ->
+          (state.uiState as? MatchesUiState.Success)
+            ?.leagueGroups?.flatMap { it.matches }
+            ?.firstOrNull { it.id == "m_today_partial" }?.homeTeam?.score == 2
+        }
+      }
+      assertEquals(3, todayCalls.get())
+      assertFalse("Recovery flag must clear once today actually recovers", vm.isReconnectRecoveryPending())
+
+      // Subsequent foreground resume within fresh TTL must NOT re-fetch
+      nowMs = 13_000L
+      vm.setForegroundActive(false)
+      vm.setForegroundActive(true)
+      runCurrent()
+      assertEquals(3, todayCalls.get())
+    } finally {
+      store.clear()
+    }
+  }
 }

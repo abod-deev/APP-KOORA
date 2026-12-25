@@ -17,7 +17,6 @@ import com.example.domain.model.MatchStatus
 import com.example.domain.model.MatchStatusCounts
 import com.example.domain.model.ThemePreference
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -26,7 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
@@ -136,7 +135,10 @@ class MatchesViewModel(
 
   private val isForegroundActive = MutableStateFlow(true)
   private var lastLiveSyncAtMs: Long = 0L
-  private var lastReconnectRecoveryAtMs: Long = 0L
+  private var lastCompletedRecoveryAtMs: Long = 0L
+  private var disconnectGeneration: Long = 0L
+  private var lastCompletedRecoveryDisconnectGen: Long = -1L
+  private var inFlightRecoveryDisconnectGen: Long = -1L
   private var lastKnownToday: MatchDay = todayProvider()
   private var currentLoopIntervalMs: Long = 0L
   private var wasOfflineAfterLaunch: Boolean = false
@@ -151,6 +153,7 @@ class MatchesViewModel(
   private var loadLiveToken: Long = 0L
   private var refreshLiveTodayJob: Job? = null
   private var refreshLiveTodayToken: Long = 0L
+  private var reconnectDispatchJob: Job? = null
   private var reconnectRecoveryJob: Job? = null
   private var liveAutoLoopJob: Job? = null
   private var lastSyncedFavoriteMeta: Map<String, Pair<String, String?>> = emptyMap()
@@ -498,6 +501,8 @@ class MatchesViewModel(
     val wasActive = isForegroundActive.value
     isForegroundActive.value = active
     if (!active) {
+      reconnectDispatchJob?.cancel()
+      reconnectDispatchJob = null
       reconnectRecoveryJob?.cancel()
       reconnectRecoveryJob = null
       return
@@ -507,8 +512,10 @@ class MatchesViewModel(
       val today = todayProvider()
       val dayRolledOver = handleDayRolloverIfNeeded(today)
       if (wasOfflineAfterLaunch) {
-        wasOfflineAfterLaunch = false
-        scheduleReconnectRecovery(forceTodayRefresh = dayRolledOver)
+        scheduleReconnectRecovery(
+          forceTodayRefresh = dayRolledOver,
+          targetDisconnectGen = disconnectGeneration,
+        )
         adjustLiveAutoRefreshLoopIfNeeded(nowMs)
         return
       }
@@ -536,16 +543,18 @@ class MatchesViewModel(
     }
   }
 
-  @OptIn(FlowPreview::class)
   private fun observeConnectivityForGate() {
     val observer = connectivityObserver ?: return
     viewModelScope.launch {
       var lastOnlineState: Boolean? = null
       observer.observeIsOnline()
-        .debounce { online -> if (!hasOpenedOnline.value && online) 0L else 350L }
+        .distinctUntilChanged()
         .collect { online ->
           if (!online) {
+            reconnectDispatchJob?.cancel()
+            reconnectDispatchJob = null
             if (hasOpenedOnline.value) {
+              disconnectGeneration += 1L
               wasOfflineAfterLaunch = true
             }
             lastOnlineState = false
@@ -560,8 +569,19 @@ class MatchesViewModel(
             if (!isForegroundActive.value) {
               wasOfflineAfterLaunch = true
             } else {
-              wasOfflineAfterLaunch = false
-              scheduleReconnectRecovery()
+              val targetGen = disconnectGeneration
+              reconnectDispatchJob?.cancel()
+              reconnectDispatchJob = viewModelScope.launch {
+                delay(RECONNECT_SETTLE_DELAY_MS)
+                if (isActive &&
+                  isForegroundActive.value &&
+                  hasOpenedOnline.value &&
+                  observer.isOnline() &&
+                  (wasOfflineAfterLaunch || targetGen > lastCompletedRecoveryDisconnectGen)
+                ) {
+                  scheduleReconnectRecovery(targetDisconnectGen = disconnectGeneration)
+                }
+              }
             }
           }
           lastOnlineState = true
@@ -579,17 +599,29 @@ class MatchesViewModel(
     return true
   }
 
-  private fun scheduleReconnectRecovery(forceTodayRefresh: Boolean = false) {
+  private fun scheduleReconnectRecovery(
+    forceTodayRefresh: Boolean = false,
+    targetDisconnectGen: Long = disconnectGeneration,
+  ) {
     if (!hasOpenedOnline.value || !isForegroundActive.value) return
+    if (connectivityObserver?.isOnline() == false) return
     val nowMs = repository.currentTimeMillis()
     val hasErroredFeed = rawMatchesState.value?.result?.isFailure == true ||
       todayMatchesResult.value?.isFailure == true ||
       liveMatchesResult.value?.isFailure == true
-    val elapsed = nowMs - lastReconnectRecoveryAtMs
-    if (!forceTodayRefresh && !hasErroredFeed && lastReconnectRecoveryAtMs > 0L && elapsed in 0L until 1_500L) {
+    val hasUnrecoveredDisconnect = wasOfflineAfterLaunch || targetDisconnectGen > lastCompletedRecoveryDisconnectGen
+    val elapsedSinceSuccess = nowMs - lastCompletedRecoveryAtMs
+    if (!forceTodayRefresh &&
+      !hasErroredFeed &&
+      !hasUnrecoveredDisconnect &&
+      lastCompletedRecoveryAtMs > 0L &&
+      elapsedSinceSuccess in 0L until 1_500L
+    ) {
       return
     }
-    lastReconnectRecoveryAtMs = nowMs
+    if (inFlightRecoveryDisconnectGen == targetDisconnectGen && refreshLiveTodayJob?.isActive == true) {
+      return
+    }
     reconnectRecoveryJob?.cancel()
     reconnectRecoveryJob = viewModelScope.launch {
       val today = todayProvider()
@@ -605,20 +637,26 @@ class MatchesViewModel(
         !repository.isLiveCacheFresh() ||
         hasActiveOrImminentTodayOrLive(nowMs)
 
-      if (forceTodayRefresh || dayRolledOver || todayErroredOrMissing || todayStale) {
+      if (forceTodayRefresh || dayRolledOver || hasUnrecoveredDisconnect || todayErroredOrMissing || todayStale) {
+        inFlightRecoveryDisconnectGen = targetDisconnectGen
         refreshTodayAndLiveSchedule(
           forceRefresh = true,
           showScheduleSpinner = currentDay == today && currentPayload?.isSuccess != true,
           showLiveSpinner = false,
+          isReconnectRecovery = hasUnrecoveredDisconnect,
         )
       }
 
       if (currentDay != today) {
-        val selectedNeedsRecover = currentPayload == null ||
+        val selectedNeedsRecover = hasUnrecoveredDisconnect ||
+          currentPayload == null ||
           currentPayload.isFailure ||
           !repository.isDateCacheFresh(currentDay)
         if (selectedNeedsRecover) {
-          loadMatches(day = currentDay, forceRefresh = currentPayload?.isFailure == true)
+          loadMatches(
+            day = currentDay,
+            forceRefresh = hasUnrecoveredDisconnect || currentPayload?.isFailure == true,
+          )
         }
       }
     }
@@ -716,9 +754,11 @@ class MatchesViewModel(
     forceRefresh: Boolean,
     showScheduleSpinner: Boolean,
     showLiveSpinner: Boolean,
+    isReconnectRecovery: Boolean = false,
   ) {
     val today = todayProvider()
     val token = ++refreshLiveTodayToken
+    val capturedDisconnectGen = disconnectGeneration
     refreshLiveTodayJob?.cancel()
     val capturedScheduleToken = if (showScheduleSpinner || selectedDate.value == today) {
       if (showScheduleSpinner) {
@@ -778,6 +818,15 @@ class MatchesViewModel(
             val syncNowMs = repository.currentTimeMillis()
             lastLiveSyncAtMs = syncNowMs
             lastKnownToday = today
+            if (capturedDisconnectGen == disconnectGeneration &&
+              connectivityObserver?.isOnline() != false
+            ) {
+              if (wasOfflineAfterLaunch || isReconnectRecovery || capturedDisconnectGen > lastCompletedRecoveryDisconnectGen) {
+                wasOfflineAfterLaunch = false
+                lastCompletedRecoveryDisconnectGen = capturedDisconnectGen
+                lastCompletedRecoveryAtMs = syncNowMs
+              }
+            }
             val liveSuccess = Result.success(sync.liveMatches)
             val todaySuccess = Result.success(sync.todayMatches)
             liveMatchesResult.value = liveSuccess
@@ -806,6 +855,9 @@ class MatchesViewModel(
         )
       } finally {
         if (refreshLiveTodayToken == token) {
+          if (isReconnectRecovery || inFlightRecoveryDisconnectGen == capturedDisconnectGen) {
+            inFlightRecoveryDisconnectGen = -1L
+          }
           if (showLiveSpinner) isRefreshingLive.value = false
           if (showScheduleSpinner) isRefreshing.value = false
         }
@@ -1312,6 +1364,15 @@ class MatchesViewModel(
         )
       }
     }
+  }
+
+  internal fun isReconnectRecoveryPending(): Boolean = wasOfflineAfterLaunch
+
+  internal fun isReconnectRecoveryInFlight(): Boolean =
+    inFlightRecoveryDisconnectGen >= 0L && refreshLiveTodayJob?.isActive == true
+
+  companion object {
+    private const val RECONNECT_SETTLE_DELAY_MS = 350L
   }
 
   class Factory(
