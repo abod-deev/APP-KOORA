@@ -3417,4 +3417,127 @@ class MalaebViewModelsAndUiLogicTest {
       store.clear()
     }
   }
+
+  @Test
+  fun testLaunchWarmUpRethrowsCancellationExceptionAndDoesNotWarmUp() = runTest {
+    val tomorrowParam = MatchDay.today().plusDays(1).toApiDateParam()
+    val warmUpCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String): EspnScoreboardResponse {
+        if (dates == tomorrowParam) {
+          warmUpCalls.incrementAndGet()
+        }
+        return EspnScoreboardResponse()
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        EspnScoreboardResponse()
+
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        EspnMatchSummaryResponse()
+
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        EspnTeamScheduleResponse()
+
+      override suspend fun getLeagueStandings(league: String): EspnStandingsResponse {
+        warmUpCalls.incrementAndGet()
+        return EspnStandingsResponse()
+      }
+    }
+
+    val prefReadCount = java.util.concurrent.atomic.AtomicInteger(0)
+    val cancellingDataStore = object : androidx.datastore.core.DataStore<androidx.datastore.preferences.core.Preferences> {
+      override val data: Flow<androidx.datastore.preferences.core.Preferences> =
+        kotlinx.coroutines.flow.flow {
+          prefReadCount.incrementAndGet()
+          throw kotlinx.coroutines.CancellationException("simulated cancellation while reading prefs")
+        }
+
+      override suspend fun updateData(
+        transform: suspend (t: androidx.datastore.preferences.core.Preferences) -> androidx.datastore.preferences.core.Preferences,
+      ): androidx.datastore.preferences.core.Preferences =
+        throw UnsupportedOperationException("not used")
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, enableLaunchCacheWarming = true)
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, UserPreferencesRepository(cancellingDataStore))
+    store.put("cancel_warmup_vm", vm)
+    try {
+      runCurrent()
+      assertTrue("prefFlows.first() must have been attempted", prefReadCount.get() >= 1)
+      // warmUpCacheOnLaunch uses Dispatchers.IO + delay(450L); wait real time to prove it was never invoked.
+      kotlinx.coroutines.withContext(Dispatchers.Default) {
+        kotlinx.coroutines.delay(750L)
+      }
+      assertEquals(
+        "CancellationException during prefFlows.first() must prevent warmUpCacheOnLaunch from running",
+        0,
+        warmUpCalls.get(),
+      )
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun testLaunchWarmUpFallsBackOnRealPreferenceException() = runTest {
+    val tomorrowParam = MatchDay.today().plusDays(1).toApiDateParam()
+    val warmUpTriggered = CompletableDeferred<Unit>()
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String): EspnScoreboardResponse {
+        if (dates == tomorrowParam) {
+          warmUpTriggered.complete(Unit)
+        }
+        return EspnScoreboardResponse()
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        EspnScoreboardResponse()
+
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        EspnMatchSummaryResponse()
+
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        EspnTeamScheduleResponse()
+
+      override suspend fun getLeagueStandings(league: String): EspnStandingsResponse {
+        warmUpTriggered.complete(Unit)
+        return EspnStandingsResponse()
+      }
+    }
+
+    val failingDataStore = object : androidx.datastore.core.DataStore<androidx.datastore.preferences.core.Preferences> {
+      override val data: Flow<androidx.datastore.preferences.core.Preferences> =
+        kotlinx.coroutines.flow.flow {
+          throw IOException("simulated disk failure")
+        }
+
+      override suspend fun updateData(
+        transform: suspend (t: androidx.datastore.preferences.core.Preferences) -> androidx.datastore.preferences.core.Preferences,
+      ): androidx.datastore.preferences.core.Preferences =
+        throw UnsupportedOperationException("not used")
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, enableLaunchCacheWarming = true)
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, UserPreferencesRepository(failingDataStore))
+    store.put("fallback_warmup_vm", vm)
+    try {
+      runCurrent()
+      val reached = kotlinx.coroutines.withContext(Dispatchers.Default) {
+        kotlinx.coroutines.withTimeoutOrNull(3_000L) {
+          warmUpTriggered.await()
+          true
+        }
+      } ?: false
+      assertTrue(
+        "Non-cancellation IOException must fall back to default leagues and still run warmUpCacheOnLaunch",
+        reached,
+      )
+    } finally {
+      store.clear()
+    }
+  }
 }
+

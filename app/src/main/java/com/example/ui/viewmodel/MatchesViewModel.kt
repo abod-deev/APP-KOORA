@@ -16,6 +16,7 @@ import com.example.domain.model.MatchItem
 import com.example.domain.model.MatchStatus
 import com.example.domain.model.MatchStatusCounts
 import com.example.domain.model.ThemePreference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -485,10 +486,14 @@ class MatchesViewModel(
     }
     if (repository.shouldWarmUpOnLaunch) {
       viewModelScope.launch {
-        val preferred = runCatching {
+        val preferred = try {
           val prefs = prefFlows.first()
           (prefs.leagueOrder + LeagueCatalog.topPresetSlugs).distinct()
-        }.getOrDefault(LeagueCatalog.topPresetSlugs.toList())
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          LeagueCatalog.topPresetSlugs.toList()
+        }
         repository.warmUpCacheOnLaunch(
           referenceToday = todayProvider(),
           preferredLeagueSlugs = preferred,

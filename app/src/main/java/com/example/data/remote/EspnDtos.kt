@@ -3,7 +3,8 @@ package com.example.data.remote
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.JsonQualifier
 
-@Retention(AnnotationRetention.RUNTIME)
+// Kotlin annotations default to RUNTIME retention at bytecode/runtime level;
+// omitting explicit @Retention avoids Moshi 1.15.2 + KSP2 enum-proxy crash in MoshiApiUtilKt.generator.
 @Target(
   AnnotationTarget.FUNCTION,
   AnnotationTarget.PROPERTY,
@@ -13,7 +14,6 @@ import com.squareup.moshi.JsonQualifier
 @JsonQualifier
 annotation class FlexibleCalendar
 
-@Retention(AnnotationRetention.RUNTIME)
 @Target(
   AnnotationTarget.FUNCTION,
   AnnotationTarget.PROPERTY,
@@ -23,7 +23,6 @@ annotation class FlexibleCalendar
 @JsonQualifier
 annotation class FlexibleInt
 
-@Retention(AnnotationRetention.RUNTIME)
 @Target(
   AnnotationTarget.FUNCTION,
   AnnotationTarget.PROPERTY,
@@ -47,6 +46,7 @@ data class EspnLinkDto(
   val shortText: String? = null,
 )
 
+@JsonClass(generateAdapter = true)
 data class EspnLeagueDto(
   val id: String? = null,
   val name: String? = null,
@@ -97,6 +97,7 @@ data class EspnSeasonDto(
   val type: Int? = null,
 )
 
+@JsonClass(generateAdapter = true)
 data class EspnCompetitionDto(
   val id: String? = null,
   val uid: String? = null,
@@ -299,6 +300,7 @@ data class EspnBoxscoreTeamDto(
   val statistics: List<EspnStatDto>? = null,
 )
 
+@JsonClass(generateAdapter = true)
 data class EspnGameInfoDto(
   val venue: EspnVenueDto? = null,
   @FlexibleInt val attendance: Int? = null,
@@ -351,6 +353,7 @@ data class EspnRosterDto(
   val roster: List<EspnRosterEntryDto>? = null,
 )
 
+@JsonClass(generateAdapter = true)
 data class EspnRosterEntryDto(
   @FlexibleBool val active: Boolean? = null,
   @FlexibleBool val starter: Boolean? = null,
@@ -469,6 +472,7 @@ data class EspnTeamScheduleEventDto(
   val competitions: List<EspnTeamScheduleCompetitionDto>? = null,
 )
 
+@JsonClass(generateAdapter = true)
 data class EspnTeamScheduleCompetitionDto(
   val id: String? = null,
   val uid: String? = null,
@@ -508,6 +512,7 @@ data class EspnStandingsChildDto(
   val standings: EspnStandingsTableDto? = null,
 )
 
+@JsonClass(generateAdapter = true)
 data class EspnStandingsTableDto(
   val id: String? = null,
   val name: String? = null,
@@ -524,6 +529,7 @@ data class EspnStandingsEntryDto(
   val stats: List<EspnStandingsStatDto>? = null,
 )
 
+@JsonClass(generateAdapter = true)
 data class EspnStandingsNoteDto(
   val color: String? = null,
   val description: String? = null,

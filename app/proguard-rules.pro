@@ -12,10 +12,18 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve line numbers for readable Release crash stack traces while hiding source filenames.
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Preserve Moshi @JsonQualifier annotations referenced by generated adapters
+# (@FlexibleCalendar, @FlexibleInt, @FlexibleBool in EspnDtos.kt).
+-keep @com.squareup.moshi.JsonQualifier @interface *
+
+# Preserve custom @FromJson / @ToJson adapter methods discovered reflectively
+# by Moshi.Builder.add(...) in NetworkModule.kt.
+-keepclassmembers class * {
+    @com.squareup.moshi.FromJson *;
+    @com.squareup.moshi.ToJson *;
+}
+
