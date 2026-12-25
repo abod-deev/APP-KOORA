@@ -49,7 +49,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.AfterClass
@@ -1443,7 +1445,8 @@ class MalaebViewModelsAndUiLogicTest {
 
       vm.refresh()
       firstRefreshStarted.await()
-      assertTrue(vm.screenState.value.isRefreshing)
+      val refreshingState = vm.screenState.first { it.isRefreshing }
+      assertTrue(refreshingState.isRefreshing)
 
       // Supersede first refresh before it completes
       vm.refresh()
@@ -1458,6 +1461,1129 @@ class MalaebViewModelsAndUiLogicTest {
       assertFalse(settled.isRefreshing)
     } finally {
       vmStore.clear()
+    }
+  }
+
+  @Test
+  fun `LeagueMatchesViewModel shows CANCELED, SUSPENDED, ABANDONED, and UNKNOWN only in ALL without duplicates`() = runTest {
+    fun event(id: String, name: String, state: String, detail: String = "") = EspnEventDto(
+      id = id,
+      date = "2026-12-08T19:00Z",
+      competitions = listOf(
+        EspnCompetitionDto(
+          id = id,
+          status = EspnStatusDto(type = EspnStatusTypeDto(name = name, state = state, detail = detail)),
+          competitors = listOf(
+            EspnCompetitorDto(homeAway = "home", team = EspnTeamDto(id = "359", displayName = "Arsenal")),
+            EspnCompetitorDto(homeAway = "away", team = EspnTeamDto(id = "363", displayName = "Chelsea")),
+          ),
+        ),
+      ),
+    )
+
+    val api = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?): EspnScoreboardResponse {
+        return EspnScoreboardResponse(
+          leagues = listOf(EspnLeagueDto(id = "700", name = "Premier League", slug = "eng.1")),
+          events = listOf(
+            event("m_live", "STATUS_FIRST_HALF", "in"),
+            event("m_up", "STATUS_SCHEDULED", "pre"),
+            event("m_fin", "STATUS_FULL_TIME", "post"),
+            event("m_can", "STATUS_CANCELED", "post"),
+            event("m_sus", "STATUS_SUSPENDED", "in"),
+            event("m_abn", "STATUS_ABANDONED", "post"),
+            event("m_unk", "STATUS_MYSTERY", "", detail = "SEMI-FINAL"),
+          ),
+        )
+      }
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+
+    val repo = FootballRepository(api = api, scores365Api = null)
+    val vmStore = ViewModelStore()
+    val vm = LeagueMatchesViewModel(repo, "eng.1", "الدوري الإنجليزي", null)
+    vmStore.put("league_non_std_vm", vm)
+    try {
+      val allState = vm.screenState.first { it.uiState is LeagueMatchesUiState.Success }.uiState as LeagueMatchesUiState.Success
+      val allIds = allState.dayGroups.flatMap { it.matches }.map { it.id }
+      assertEquals(7, allState.counts.all)
+      assertEquals(1, allState.counts.live)
+      assertEquals(1, allState.counts.upcoming)
+      assertEquals(1, allState.counts.finished)
+      assertEquals(allIds.size, allIds.toSet().size)
+      assertEquals(setOf("m_live", "m_up", "m_fin", "m_can", "m_sus", "m_abn", "m_unk"), allIds.toSet())
+
+      vm.selectFilter(MatchFilter.LIVE)
+      val liveIds = (vm.screenState.first { it.selectedFilter == MatchFilter.LIVE }.uiState as LeagueMatchesUiState.Success)
+        .dayGroups.flatMap { it.matches }.map { it.id }
+      assertEquals(listOf("m_live"), liveIds)
+
+      vm.selectFilter(MatchFilter.UPCOMING)
+      val upIds = (vm.screenState.first { it.selectedFilter == MatchFilter.UPCOMING }.uiState as LeagueMatchesUiState.Success)
+        .dayGroups.flatMap { it.matches }.map { it.id }
+      assertEquals(listOf("m_up"), upIds)
+
+      vm.selectFilter(MatchFilter.FINISHED)
+      val finIds = (vm.screenState.first { it.selectedFilter == MatchFilter.FINISHED }.uiState as LeagueMatchesUiState.Success)
+        .dayGroups.flatMap { it.matches }.map { it.id }
+      assertEquals(listOf("m_fin"), finIds)
+    } finally {
+      vmStore.clear()
+    }
+  }
+
+  @Test
+  fun `TeamMatchesViewModel shows CANCELED, SUSPENDED, ABANDONED, and UNKNOWN only in ALL without duplicates`() = runTest {
+    fun teamEvent(id: String, name: String, state: String, detail: String = "") = EspnTeamScheduleEventDto(
+      id = id,
+      date = "2026-12-08T19:00Z",
+      competitions = listOf(
+        EspnTeamScheduleCompetitionDto(
+          id = id,
+          status = EspnStatusDto(type = EspnStatusTypeDto(name = name, state = state, detail = detail)),
+          competitors = listOf(
+            EspnTeamScheduleCompetitorDto(homeAway = "home", team = EspnTeamDto(id = "86", displayName = "Real Madrid")),
+            EspnTeamScheduleCompetitorDto(homeAway = "away", team = EspnTeamDto(id = "83", displayName = "Barcelona")),
+          ),
+        ),
+      ),
+    )
+
+    val api = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?): EspnTeamScheduleResponse {
+        return EspnTeamScheduleResponse(
+          events = listOf(
+            teamEvent("t_live", "STATUS_FIRST_HALF", "in"),
+            teamEvent("t_up", "STATUS_SCHEDULED", "pre"),
+            teamEvent("t_fin", "STATUS_FULL_TIME", "post"),
+            teamEvent("t_can", "STATUS_CANCELED", "post"),
+            teamEvent("t_sus", "STATUS_SUSPENDED", "in"),
+            teamEvent("t_abn", "STATUS_ABANDONED", "post"),
+            teamEvent("t_unk", "STATUS_MYSTERY", "", detail = "SEMI-FINAL"),
+          ),
+        )
+      }
+    }
+
+    val repo = FootballRepository(api = api, scores365Api = null)
+    val vmStore = ViewModelStore()
+    val vm = TeamMatchesViewModel(repo, "86", "ريال مدريد", null, "esp.1")
+    vmStore.put("team_non_std_vm", vm)
+    try {
+      val allState = vm.screenState.first { it.uiState is TeamMatchesUiState.Success }.uiState as TeamMatchesUiState.Success
+      val allIds = allState.dayGroups.flatMap { it.matches }.map { it.id }
+      assertEquals(7, allState.counts.all)
+      assertEquals(1, allState.counts.live)
+      assertEquals(1, allState.counts.upcoming)
+      assertEquals(1, allState.counts.finished)
+      assertEquals(allIds.size, allIds.toSet().size)
+      assertEquals(setOf("t_live", "t_up", "t_fin", "t_can", "t_sus", "t_abn", "t_unk"), allIds.toSet())
+
+      vm.selectFilter(MatchFilter.LIVE)
+      val liveIds = (vm.screenState.first { it.selectedFilter == MatchFilter.LIVE }.uiState as TeamMatchesUiState.Success)
+        .dayGroups.flatMap { it.matches }.map { it.id }
+      assertEquals(listOf("t_live"), liveIds)
+
+      vm.selectFilter(MatchFilter.UPCOMING)
+      val upIds = (vm.screenState.first { it.selectedFilter == MatchFilter.UPCOMING }.uiState as TeamMatchesUiState.Success)
+        .dayGroups.flatMap { it.matches }.map { it.id }
+      assertEquals(listOf("t_up"), upIds)
+
+      vm.selectFilter(MatchFilter.FINISHED)
+      val finIds = (vm.screenState.first { it.selectedFilter == MatchFilter.FINISHED }.uiState as TeamMatchesUiState.Success)
+        .dayGroups.flatMap { it.matches }.map { it.id }
+      assertEquals(listOf("t_fin"), finIds)
+    } finally {
+      vmStore.clear()
+    }
+  }
+
+  private fun createTestPreferencesRepo(scope: kotlinx.coroutines.CoroutineScope): UserPreferencesRepository {
+    val tempPrefsFile = File.createTempFile("malaeb_p2_test_", ".preferences_pb").apply {
+      deleteOnExit()
+    }
+    val dataStore = PreferenceDataStoreFactory.create(
+      scope = scope,
+      produceFile = { tempPrefsFile },
+    )
+    return UserPreferencesRepository(dataStore)
+  }
+
+  private fun scoreboardWithEvent(
+    eventId: String,
+    homeScore: String = "0",
+    awayScore: String = "0",
+    state: String = "in",
+    statusName: String = "STATUS_FIRST_HALF",
+    displayClock: String = "32'",
+    clock: Double = 1920.0,
+    date: String = "2026-12-21T17:00Z",
+    leagueSlug: String = "eng.1",
+  ): EspnScoreboardResponse = EspnScoreboardResponse(
+    leagues = listOf(EspnLeagueDto(id = "23", name = "Premier League", slug = leagueSlug)),
+    events = listOf(
+      EspnEventDto(
+        id = eventId,
+        date = date,
+        competitions = listOf(
+          EspnCompetitionDto(
+            id = eventId,
+            date = date,
+            status = EspnStatusDto(
+              clock = clock,
+              displayClock = displayClock,
+              type = EspnStatusTypeDto(state = state, name = statusName, completed = state == "post"),
+            ),
+            competitors = listOf(
+              EspnCompetitorDto(homeAway = "home", score = homeScore, team = EspnTeamDto(id = "359", displayName = "Arsenal")),
+              EspnCompetitorDto(homeAway = "away", score = awayScore, team = EspnTeamDto(id = "363", displayName = "Chelsea")),
+            ),
+          ),
+        ),
+      ),
+    ),
+  )
+
+  @Test
+  fun `MatchesViewModel deduplicates today and live refresh into one request pair and skips redundant stale check`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    val yesterdayParam = today.plusDays(-1).toApiDateParam()
+    val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val yesterdayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val api = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String): EspnScoreboardResponse {
+        when (dates) {
+          todayParam -> todayCalls.incrementAndGet()
+          yesterdayParam -> yesterdayCalls.incrementAndGet()
+        }
+        return if (dates == todayParam) {
+          scoreboardWithEvent(eventId = "m_dedup_1", homeScore = "1", awayScore = "0")
+        } else {
+          EspnScoreboardResponse()
+        }
+      }
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+
+    var nowMs = 10_000L
+    val repo = FootballRepository(api = api, scores365Api = null, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, createTestPreferencesRepo(backgroundScope))
+    store.put("p2_dedup_vm", vm)
+    try {
+      vm.screenState.first { it.uiState is MatchesUiState.Success && it.liveTodayUiState is MatchesUiState.Success }
+      assertEquals("Launch on today must issue 1 all|today request (not 2)", 1, todayCalls.get())
+      assertEquals("Launch on today must issue 1 all|yesterday request", 1, yesterdayCalls.get())
+
+      // Tapping Live screen right away while cache is fresh should issue 0 network requests
+      vm.refreshLiveTodayIfStale()
+      runCurrent()
+      assertEquals(1, todayCalls.get())
+      assertEquals(1, yesterdayCalls.get())
+
+      // Explicit refresh() on today fires ONE unified today+live request pair (1 today + 1 yesterday)
+      nowMs = 20_000L
+      vm.refresh()
+      vm.screenState.first { !it.isRefreshing && !it.isRefreshingLive && todayCalls.get() >= 2 }
+      assertEquals(2, todayCalls.get())
+      assertEquals(2, yesterdayCalls.get())
+
+      // Explicit refreshLiveToday() fires ONE unified request pair
+      nowMs = 30_000L
+      vm.refreshLiveToday()
+      vm.screenState.first { !it.isRefreshingLive && todayCalls.get() >= 3 }
+      assertEquals(3, todayCalls.get())
+      assertEquals(3, yesterdayCalls.get())
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchesViewModel refreshLiveToday cancels superseded job and ignores stale delayed result`() = runTest {
+    val todayParam = MatchDay.today().toApiDateParam()
+    val slowStarted = CompletableDeferred<Unit>()
+    val slowGate = CompletableDeferred<Unit>()
+    val fastDone = CompletableDeferred<Unit>()
+    val callCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val api = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String): EspnScoreboardResponse {
+        if (dates != todayParam) return EspnScoreboardResponse()
+        return when (callCounter.incrementAndGet()) {
+          1 -> scoreboardWithEvent(eventId = "m_sup", homeScore = "0", awayScore = "0", displayClock = "10'", clock = 600.0)
+          2 -> {
+            slowStarted.complete(Unit)
+            slowGate.await()
+            scoreboardWithEvent(eventId = "m_sup", homeScore = "1", awayScore = "0", displayClock = "25'", clock = 1500.0)
+          }
+          else -> {
+            val res = scoreboardWithEvent(eventId = "m_sup", homeScore = "3", awayScore = "1", displayClock = "70'", clock = 4200.0)
+            fastDone.complete(Unit)
+            res
+          }
+        }
+      }
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+
+    var nowMs = 10_000L
+    val repo = FootballRepository(api = api, scores365Api = null, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, createTestPreferencesRepo(backgroundScope))
+    store.put("p2_supersede_vm", vm)
+    try {
+      vm.screenState.first { it.uiState is MatchesUiState.Success }
+
+      nowMs = 20_000L
+      vm.refreshLiveToday()
+      slowStarted.await()
+
+      // Supersede with a newer manual refresh before slow call completes
+      nowMs = 30_000L
+      vm.refreshLiveToday()
+      fastDone.await()
+      slowGate.complete(Unit)
+
+      val latestState = vm.screenState.first { state ->
+        !state.isRefreshingLive &&
+          (state.liveTodayUiState as? MatchesUiState.Success)
+            ?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.homeTeam?.score == 3
+      }
+      val liveMatch = latestState.liveTodayGroups.flatMap { it.matches }.single()
+      assertEquals(3, liveMatch.homeTeam.score)
+      assertEquals(1, liveMatch.awayTeam.score)
+      assertFalse(latestState.isRefreshingLive)
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchesViewModel updates LIVE scores, pauses polling in background, and stops polling once match finishes`() = runTest {
+    val todayParam = MatchDay.today().toApiDateParam()
+    var step = 0
+    var nowMs = 10_000L
+    val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        val url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/scoreboard?dates=$dates"
+        val body = if (dates != todayParam) {
+          EspnScoreboardResponse()
+        } else {
+          todayCalls.incrementAndGet()
+          when (step) {
+            0 -> scoreboardWithEvent(eventId = "m_life", homeScore = "1", awayScore = "0", state = "in", statusName = "STATUS_FIRST_HALF", displayClock = "40'", clock = 2400.0)
+            1 -> scoreboardWithEvent(eventId = "m_life", homeScore = "2", awayScore = "1", state = "in", statusName = "STATUS_SECOND_HALF", displayClock = "85'", clock = 5100.0)
+            else -> scoreboardWithEvent(eventId = "m_life", homeScore = "2", awayScore = "1", state = "post", statusName = "STATUS_FULL_TIME", displayClock = "FT", clock = 5400.0)
+          }
+        }
+        val req = okhttp3.Request.Builder().url(url).build()
+        val okResp = okhttp3.Response.Builder()
+          .request(req)
+          .protocol(okhttp3.Protocol.HTTP_1_1)
+          .code(200)
+          .message("OK")
+          .receivedResponseAtMillis(nowMs)
+          .networkResponse(
+            okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .receivedResponseAtMillis(nowMs)
+              .build(),
+          )
+          .build()
+        return retrofit2.Response.success(body, okResp)
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, createTestPreferencesRepo(backgroundScope))
+    store.put("p2_poll_vm", vm)
+    try {
+      vm.screenState.first { it.uiState is MatchesUiState.Success }
+      assertEquals(1, todayCalls.get())
+
+      // Background app -> advancing 45s MUST NOT poll
+      vm.setForegroundActive(false)
+      nowMs = 60_000L
+      advanceTimeBy(46_000L)
+      runCurrent()
+      assertEquals("Background app must not run auto-refresh loop calls", 1, todayCalls.get())
+
+      // Return to foreground with stale sync (>30s) -> resumes & sees updated 2-1 score
+      step = 1
+      nowMs = 110_000L
+      vm.setForegroundActive(true)
+      val updatedState = vm.screenState.first { state ->
+        (state.uiState as? MatchesUiState.Success)
+          ?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.homeTeam?.score == 2
+      }
+      assertEquals(1, updatedState.liveTodayCount)
+      val callsAfterResume = todayCalls.get()
+
+      // Next 45s live tick finishes the match (FINISHED)
+      step = 2
+      nowMs = 160_000L
+      advanceTimeBy(46_000L)
+      val finishedState = vm.screenState.first { state ->
+        (state.uiState as? MatchesUiState.Success)
+          ?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.status == MatchStatus.FINISHED
+      }
+      assertEquals(0, finishedState.liveTodayCount)
+      val callsAtFinish = todayCalls.get()
+      assertTrue(callsAtFinish > callsAfterResume)
+
+      // Subsequent 45s ticks MUST stop polling once all today/live matches have ended
+      nowMs = 260_000L
+      advanceTimeBy(95_000L)
+      runCurrent()
+      assertEquals("Polling must stop after match ends", callsAtFinish, todayCalls.get())
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchesViewModel preserves valid cache on disconnect, debounces flapping, and recovers cleanly`() = runTest {
+    val todayParam = MatchDay.today().toApiDateParam()
+    var step = 0
+    val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val onlineFlow = MutableStateFlow(true)
+    val observer = object : ConnectivityObserver {
+      override fun isOnline(): Boolean = onlineFlow.value
+      override fun observeIsOnline(): Flow<Boolean> = onlineFlow
+    }
+
+    val api = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String): EspnScoreboardResponse {
+        if (dates != todayParam) return EspnScoreboardResponse()
+        todayCalls.incrementAndGet()
+        return if (step == 0) {
+          scoreboardWithEvent(eventId = "m_rec", homeScore = "1", awayScore = "0", state = "in", statusName = "STATUS_FIRST_HALF", displayClock = "30'")
+        } else {
+          scoreboardWithEvent(eventId = "m_rec", homeScore = "2", awayScore = "0", state = "in", statusName = "STATUS_SECOND_HALF", displayClock = "60'")
+        }
+      }
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+
+    var nowMs = 10_000L
+    val repo = FootballRepository(api = api, scores365Api = null, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, createTestPreferencesRepo(backgroundScope), observer)
+    store.put("p2_rec_vm", vm)
+    try {
+      vm.screenState.first { it.uiState is MatchesUiState.Success }
+      assertEquals(1, todayCalls.get())
+
+      // Temporary offline drop preserves cached UI & data
+      onlineFlow.value = false
+      advanceTimeBy(400L)
+      runCurrent()
+      val duringOffline = vm.screenState.value
+      assertTrue(duringOffline.uiState is MatchesUiState.Success)
+      assertFalse(duringOffline.requiresOnlineConnection)
+      assertEquals(1, repo.getCachedMatchesForDate(MatchDay.today())?.size)
+
+      // Rapid network flapping within debounce window (<350ms) should collapse into ONE recovery
+      step = 1
+      nowMs = 60_000L
+      onlineFlow.value = true
+      advanceTimeBy(100L)
+      onlineFlow.value = false
+      advanceTimeBy(100L)
+      onlineFlow.value = true
+      advanceTimeBy(400L)
+
+      val recovered = vm.screenState.first { state ->
+        (state.uiState as? MatchesUiState.Success)
+          ?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.homeTeam?.score == 2
+      }
+      assertEquals(2, (recovered.uiState as MatchesUiState.Success).leagueGroups.flatMap { it.matches }.single().homeTeam.score)
+      assertEquals("Debounced flapping must trigger only 1 recovery request", 2, todayCalls.get())
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchDetailViewModel skips redundant init fetch on fresh LIVE cache, supersedes slow refresh, pauses inactive, and stops on FINISHED`() = runTest {
+    val onlineFlow = MutableStateFlow(true)
+    val observer = object : ConnectivityObserver {
+      override fun isOnline(): Boolean = onlineFlow.value
+      override fun observeIsOnline(): Flow<Boolean> = onlineFlow
+    }
+    var summaryState = "in"
+    var summaryScore = "1"
+    val summaryCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val slowGate = CompletableDeferred<Unit>()
+    val slowStarted = CompletableDeferred<Unit>()
+    var holdThirdCall = false
+
+    val api = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String): EspnMatchSummaryResponse {
+        val count = summaryCalls.incrementAndGet()
+        if (holdThirdCall && count == 2) {
+          slowStarted.complete(Unit)
+          slowGate.await()
+          return EspnMatchSummaryResponse(
+            header = EspnSummaryHeaderDto(
+              id = eventId,
+              league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+              competitions = listOf(
+                EspnCompetitionDto(
+                  id = eventId,
+                  date = "2026-12-21T17:00Z",
+                  status = EspnStatusDto(clock = 2400.0, displayClock = "40'", type = EspnStatusTypeDto(state = "in", name = "STATUS_FIRST_HALF")),
+                  competitors = listOf(
+                    EspnCompetitorDto(homeAway = "home", score = "99", team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+                    EspnCompetitorDto(homeAway = "away", score = "0", team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+                  ),
+                ),
+              ),
+            ),
+          )
+        }
+        return EspnMatchSummaryResponse(
+          header = EspnSummaryHeaderDto(
+            id = eventId,
+            league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+            competitions = listOf(
+              EspnCompetitionDto(
+                id = eventId,
+                date = "2026-12-21T17:00Z",
+                status = EspnStatusDto(
+                  clock = 3600.0,
+                  displayClock = if (summaryState == "post") "FT" else "60'",
+                  type = EspnStatusTypeDto(
+                    state = summaryState,
+                    name = if (summaryState == "post") "STATUS_FULL_TIME" else "STATUS_SECOND_HALF",
+                    completed = summaryState == "post",
+                  ),
+                ),
+                competitors = listOf(
+                  EspnCompetitorDto(homeAway = "home", score = summaryScore, team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+                  EspnCompetitorDto(homeAway = "away", score = "0", team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+                ),
+              ),
+            ),
+          ),
+        )
+      }
+    }
+
+    var nowMs = 10_000L
+    val repo = FootballRepository(api = api, scores365Api = null, clock = { nowMs })
+    // Warm up LIVE detail cache at t=10s
+    repo.getMatchDetail("eng.1", "ev_detail_p2", forceRefresh = true).getOrThrow()
+    assertEquals(1, summaryCalls.get())
+
+    // Opening MatchDetailViewModel at t=15s (age 5s < 25s LIVE TTL) skips duplicate initial network call
+    nowMs = 15_000L
+    val store = ViewModelStore()
+    val vm = MatchDetailViewModel(repo, "eng.1", "ev_detail_p2", observer)
+    store.put("p2_detail_vm", vm)
+    try {
+      val initialSuccess = vm.uiState.first { it is MatchDetailUiState.Success } as MatchDetailUiState.Success
+      assertEquals(1, initialSuccess.data.match.homeTeam.score)
+      assertEquals("Fresh cached LIVE detail must not trigger redundant init call", 1, summaryCalls.get())
+
+      // Slow manual refresh superseded by faster newer refresh
+      holdThirdCall = true
+      summaryScore = "2"
+      nowMs = 45_000L
+      vm.refresh()
+      slowStarted.await()
+      holdThirdCall = false
+      nowMs = 46_000L
+      vm.refresh()
+      slowGate.complete(Unit)
+
+      val refreshed = vm.uiState.first { state ->
+        state is MatchDetailUiState.Success && !state.isRefreshing && state.data.match.homeTeam.score == 2
+      } as MatchDetailUiState.Success
+      assertEquals(2, refreshed.data.match.homeTeam.score)
+
+      // Pausing auto-refresh suppresses background 30s tick
+      val callsBeforePause = summaryCalls.get()
+      vm.setActiveForAutoRefresh(false)
+      nowMs = 80_000L
+      advanceTimeBy(35_000L)
+      runCurrent()
+      assertEquals("Inactive MatchDetailViewModel must not poll", callsBeforePause, summaryCalls.get())
+
+      // Resuming auto-refresh fetches stale LIVE detail that finishes (FINISHED), then stops polling forever
+      summaryState = "post"
+      summaryScore = "3"
+      nowMs = 120_000L
+      vm.setActiveForAutoRefresh(true)
+      val finishedDetail = vm.uiState.first { state ->
+        state is MatchDetailUiState.Success && state.data.match.status == MatchStatus.FINISHED
+      } as MatchDetailUiState.Success
+      assertEquals(3, finishedDetail.data.match.homeTeam.score)
+      val callsAfterFinish = summaryCalls.get()
+
+      nowMs = 200_000L
+      advanceTimeBy(65_000L)
+      runCurrent()
+      assertEquals("MatchDetailViewModel must stop polling once FINISHED", callsAfterFinish, summaryCalls.get())
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchDetailViewModel rechecks POSTPONED ABANDONED slowly and polls SUSPENDED back to LIVE`() = runTest {
+    var mode = "postponed"
+    var nowMs = 10_000L
+    val calls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) = retrofit2.Response.success(EspnStandingsResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String): retrofit2.Response<EspnMatchSummaryResponse> {
+        calls.incrementAndGet()
+        val (state, name, clockSec) = when (mode) {
+          "postponed" -> Triple("post", "STATUS_POSTPONED", 0.0)
+          "rescheduled" -> Triple("pre", "STATUS_SCHEDULED", 0.0)
+          "suspended" -> Triple("in", "STATUS_SUSPENDED", 1800.0)
+          "live" -> Triple("in", "STATUS_FIRST_HALF", 1900.0)
+          else -> Triple("post", "STATUS_ABANDONED", 1800.0)
+        }
+        val body = EspnMatchSummaryResponse(
+          header = EspnSummaryHeaderDto(
+            id = eventId,
+            league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+            competitions = listOf(
+              EspnCompetitionDto(
+                id = eventId,
+                date = "2026-12-24T20:00Z",
+                status = EspnStatusDto(clock = clockSec, displayClock = if (mode == "live") "32'" else "", type = EspnStatusTypeDto(state = state, name = name)),
+                competitors = listOf(
+                  EspnCompetitorDto(homeAway = "home", score = if (mode == "live" || mode == "suspended") "1" else "0", team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+                  EspnCompetitorDto(homeAway = "away", score = "0", team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+                ),
+              ),
+            ),
+          ),
+        )
+        val url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/summary?event=$eventId"
+        val req = okhttp3.Request.Builder().url(url).build()
+        val okResp = okhttp3.Response.Builder()
+          .request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+          .receivedResponseAtMillis(nowMs)
+          .networkResponse(
+            okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+              .receivedResponseAtMillis(nowMs).build(),
+          ).build()
+        return retrofit2.Response.success(body, okResp)
+      }
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchDetailViewModel(repo, "eng.1", "ev_status_flows")
+    store.put("p2_status_vm", vm)
+    try {
+      // 1. POSTPONED -> does NOT fast-poll at 60s, DOES recheck at 4 min and detects reschedule to UPCOMING
+      val initialPostponed = vm.uiState.first { it is MatchDetailUiState.Success } as MatchDetailUiState.Success
+      assertEquals(MatchStatus.POSTPONED, initialPostponed.data.match.status)
+      assertEquals(1, calls.get())
+
+      nowMs = 70_000L
+      advanceTimeBy(60_000L)
+      runCurrent()
+      assertEquals("POSTPONED must not fast-poll after 60s", 1, calls.get())
+
+      mode = "rescheduled"
+      nowMs = 260_000L
+      advanceTimeBy(185_000L)
+      val rescheduled = vm.uiState.first {
+        it is MatchDetailUiState.Success && it.data.match.status == MatchStatus.UPCOMING
+      } as MatchDetailUiState.Success
+      assertEquals(MatchStatus.UPCOMING, rescheduled.data.match.status)
+
+      // 2. SUSPENDED -> polls at 50s (slower than LIVE) and detects return to LIVE
+      mode = "suspended"
+      nowMs = 300_000L
+      vm.refresh()
+      vm.uiState.first { it is MatchDetailUiState.Success && it.data.match.status == MatchStatus.SUSPENDED }
+      val callsAtSuspended = calls.get()
+
+      mode = "live"
+      nowMs = 355_000L
+      advanceTimeBy(52_000L)
+      val backToLive = vm.uiState.first {
+        it is MatchDetailUiState.Success && it.data.match.status == MatchStatus.LIVE
+      } as MatchDetailUiState.Success
+      assertEquals(MatchStatus.LIVE, backToLive.data.match.status)
+      assertTrue(calls.get() > callsAtSuspended)
+
+      // 3. ABANDONED -> does NOT poll at 60s, DOES recheck at 5 min
+      mode = "abandoned"
+      nowMs = 400_000L
+      vm.refresh()
+      vm.uiState.first { it is MatchDetailUiState.Success && it.data.match.status == MatchStatus.ABANDONED }
+      val callsAtAbandoned = calls.get()
+
+      nowMs = 460_000L
+      advanceTimeBy(60_000L)
+      runCurrent()
+      assertEquals("ABANDONED must not fast-poll after 60s", callsAtAbandoned, calls.get())
+
+      mode = "rescheduled"
+      nowMs = 710_000L
+      advanceTimeBy(245_000L)
+      val abandonedRechecked = vm.uiState.first {
+        it is MatchDetailUiState.Success && it.data.match.status == MatchStatus.UPCOMING
+      } as MatchDetailUiState.Success
+      assertEquals(MatchStatus.UPCOMING, abandonedRechecked.data.match.status)
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchesViewModel tracks delayed UPCOMING past 10m and SUSPENDED matches`() = runTest {
+    val todayParam = MatchDay.today().toApiDateParam()
+    var step = 0
+    val nowBase = 1_700_000_000_000L
+    var nowMs = nowBase
+    val delayedKickoffIso = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm'Z'", java.util.Locale.US).apply {
+      timeZone = java.util.TimeZone.getTimeZone("UTC")
+    }.format(java.util.Date(nowBase - 35 * 60_000L)) // 35 minutes past scheduled kickoff!
+    val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        val url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/scoreboard?dates=$dates"
+        val body = if (dates != todayParam) {
+          EspnScoreboardResponse()
+        } else {
+          todayCalls.incrementAndGet()
+          val (state, name, score) = when (step) {
+            0 -> Triple("pre", "STATUS_SCHEDULED", "0")
+            1 -> Triple("in", "STATUS_SUSPENDED", "1")
+            else -> Triple("in", "STATUS_SECOND_HALF", "2")
+          }
+          EspnScoreboardResponse(
+            events = listOf(
+              EspnEventDto(
+                id = "m_delayed_susp",
+                date = delayedKickoffIso,
+                league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+                competitions = listOf(
+                  EspnCompetitionDto(
+                    id = "m_delayed_susp",
+                    date = delayedKickoffIso,
+                    status = EspnStatusDto(clock = 0.0, displayClock = "", type = EspnStatusTypeDto(state = state, name = name)),
+                    competitors = listOf(
+                      EspnCompetitorDto(homeAway = "home", score = score, team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+                      EspnCompetitorDto(homeAway = "away", score = "0", team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          )
+        }
+        val req = okhttp3.Request.Builder().url(url).build()
+        val okResp = okhttp3.Response.Builder()
+          .request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+          .receivedResponseAtMillis(nowMs)
+          .networkResponse(
+            okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+              .receivedResponseAtMillis(nowMs).build(),
+          ).build()
+        return retrofit2.Response.success(body, okResp)
+      }
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) = retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) = retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, createTestPreferencesRepo(backgroundScope))
+    store.put("p2_delay_vm", vm)
+    try {
+      vm.screenState.first { it.uiState is MatchesUiState.Success }
+      assertEquals(1, todayCalls.get())
+
+      // Delayed UPCOMING (35m overdue) must still poll after 60s and detect transition to SUSPENDED
+      step = 1
+      nowMs += 65_000L
+      advanceTimeBy(62_000L)
+      val suspendedState = vm.screenState.first { state ->
+        (state.uiState as? MatchesUiState.Success)?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.status == MatchStatus.SUSPENDED
+      }
+      assertEquals(MatchStatus.SUSPENDED, (suspendedState.uiState as MatchesUiState.Success).leagueGroups.flatMap { it.matches }.single().status)
+
+      // SUSPENDED must still poll after 60s and detect transition back to LIVE
+      step = 2
+      nowMs += 65_000L
+      advanceTimeBy(62_000L)
+      val liveState = vm.screenState.first { state ->
+        (state.uiState as? MatchesUiState.Success)?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.status == MatchStatus.LIVE
+      }
+      assertEquals(2, (liveState.uiState as MatchesUiState.Success).leagueGroups.flatMap { it.matches }.single().homeTeam.score)
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `background reconnect stays pending and recovers on foreground return for MatchesViewModel and MatchDetailViewModel`() = runTest {
+    val todayParam = MatchDay.today().toApiDateParam()
+    var step = 0
+    var nowMs = 10_000L
+    val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val summaryCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val onlineFlow = MutableStateFlow(true)
+    val observer = object : ConnectivityObserver {
+      override fun isOnline(): Boolean = onlineFlow.value
+      override fun observeIsOnline(): Flow<Boolean> = onlineFlow
+    }
+
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        val url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/scoreboard?dates=$dates"
+        val body = if (dates != todayParam) EspnScoreboardResponse() else {
+          todayCalls.incrementAndGet()
+          scoreboardWithEvent("m_bg_rec", if (step == 0) "0" else "2", "0", "in", "STATUS_FIRST_HALF", "30'")
+        }
+        val req = okhttp3.Request.Builder().url(url).build()
+        val okResp = okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+          .receivedResponseAtMillis(nowMs)
+          .networkResponse(okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK").receivedResponseAtMillis(nowMs).build()).build()
+        return retrofit2.Response.success(body, okResp)
+      }
+      override suspend fun getMatchSummary(league: String, eventId: String): retrofit2.Response<EspnMatchSummaryResponse> {
+        summaryCalls.incrementAndGet()
+        val body = EspnMatchSummaryResponse(
+          header = EspnSummaryHeaderDto(
+            id = eventId,
+            league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+            competitions = listOf(
+              EspnCompetitionDto(
+                id = eventId,
+                date = "2026-12-24T18:00Z",
+                status = EspnStatusDto(clock = 1800.0, displayClock = "30'", type = EspnStatusTypeDto(state = "in", name = "STATUS_FIRST_HALF")),
+                competitors = listOf(
+                  EspnCompetitorDto(homeAway = "home", score = if (step == 0) "0" else "2", team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+                  EspnCompetitorDto(homeAway = "away", score = "0", team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+                ),
+              ),
+            ),
+          ),
+        )
+        val url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/summary?event=$eventId"
+        val req = okhttp3.Request.Builder().url(url).build()
+        val okResp = okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+          .receivedResponseAtMillis(nowMs)
+          .networkResponse(okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK").receivedResponseAtMillis(nowMs).build()).build()
+        return retrofit2.Response.success(body, okResp)
+      }
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) = retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val store = ViewModelStore()
+    val matchesVm = MatchesViewModel(repo, createTestPreferencesRepo(backgroundScope), observer)
+    val detailVm = MatchDetailViewModel(repo, "eng.1", "m_bg_rec", observer)
+    store.put("bg_rec_matches", matchesVm)
+    store.put("bg_rec_detail", detailVm)
+    try {
+      matchesVm.screenState.first { it.uiState is MatchesUiState.Success }
+      detailVm.uiState.first { it is MatchDetailUiState.Success }
+      val initialTodayCalls = todayCalls.get()
+      val initialSummaryCalls = summaryCalls.get()
+
+      // Go to background -> disconnect -> reconnect while STILL in background
+      matchesVm.setForegroundActive(false)
+      detailVm.setActiveForAutoRefresh(false)
+      onlineFlow.value = false
+      advanceTimeBy(400L)
+      runCurrent()
+
+      step = 1
+      nowMs = 20_000L // Within normal TTL so recovery MUST come from pendingReconnectRecovery flag!
+      onlineFlow.value = true
+      advanceTimeBy(400L)
+      runCurrent()
+
+      assertEquals("No background recovery call allowed for MatchesViewModel", initialTodayCalls, todayCalls.get())
+      assertEquals("No background recovery call allowed for MatchDetailViewModel", initialSummaryCalls, summaryCalls.get())
+
+      // Return to foreground -> pending reconnect recovery fires immediately for BOTH ViewModels
+      matchesVm.setForegroundActive(true)
+      detailVm.setActiveForAutoRefresh(true)
+
+      val recoveredMatches = matchesVm.screenState.first { state ->
+        (state.uiState as? MatchesUiState.Success)?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.homeTeam?.score == 2
+      }
+      val recoveredDetail = detailVm.uiState.first { state ->
+        state is MatchDetailUiState.Success && state.data.match.homeTeam.score == 2
+      } as MatchDetailUiState.Success
+      assertEquals(2, (recoveredMatches.uiState as MatchesUiState.Success).leagueGroups.flatMap { it.matches }.single().homeTeam.score)
+      assertEquals(2, recoveredDetail.data.match.homeTeam.score)
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchesViewModel refreshes stale cache after long background pause even without prior LIVE match and avoids duplicate polling on tab switches`() = runTest {
+    val todayParam = MatchDay.today().toApiDateParam()
+    var step = 0
+    var nowMs = 10_000L
+    val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        val url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/scoreboard?dates=$dates"
+        val body = if (dates != todayParam) EspnScoreboardResponse() else {
+          todayCalls.incrementAndGet()
+          when (step) {
+            0 -> scoreboardWithEvent("m_idle", "0", "0", "post", "STATUS_FULL_TIME", "FT")
+            1 -> scoreboardWithEvent("m_idle", "1", "0", "in", "STATUS_FIRST_HALF", "10'")
+            else -> scoreboardWithEvent("m_idle", "2", "0", "in", "STATUS_FIRST_HALF", "12'")
+          }
+        }
+        val req = okhttp3.Request.Builder().url(url).build()
+        val okResp = okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+          .receivedResponseAtMillis(nowMs)
+          .networkResponse(okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK").receivedResponseAtMillis(nowMs).build()).build()
+        return retrofit2.Response.success(body, okResp)
+      }
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) = retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) = retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(repo, createTestPreferencesRepo(backgroundScope))
+    store.put("long_bg_vm", vm)
+    try {
+      vm.screenState.first { it.uiState is MatchesUiState.Success }
+      assertEquals(1, todayCalls.get())
+
+      // Go to background / another tab for longer than idle TTL (180s)
+      vm.setForegroundActive(false)
+      step = 1
+      nowMs = 250_000L
+      advanceTimeBy(95_000L)
+      runCurrent()
+      assertEquals("Must not poll while inactive on another tab", 1, todayCalls.get())
+
+      // Toggle back to Matches tab -> stale cache triggers refresh even though old list had only FINISHED
+      vm.setForegroundActive(true)
+      val refreshed = vm.screenState.first { state ->
+        (state.uiState as? MatchesUiState.Success)?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.status == MatchStatus.LIVE
+      }
+      assertEquals(1, refreshed.liveTodayCount)
+      assertEquals(2, todayCalls.get())
+
+      // Rapid tab switches must NOT create duplicate polling loops (exactly 1 request per 45s tick)
+      vm.setForegroundActive(false)
+      vm.setForegroundActive(true)
+      vm.setForegroundActive(false)
+      vm.setForegroundActive(true)
+      runCurrent()
+      val beforeTick = todayCalls.get()
+      assertEquals("Fresh tab switch must not issue extra call", 2, beforeTick)
+
+      step = 2
+      nowMs = 300_000L
+      advanceTimeBy(46_000L)
+      vm.screenState.first { state ->
+        (state.uiState as? MatchesUiState.Success)?.leagueGroups?.flatMap { it.matches }?.firstOrNull()?.homeTeam?.score == 2
+      }
+      assertEquals("Exactly 1 polling request per 45s tick after tab switches", beforeTick + 1, todayCalls.get())
+    } finally {
+      store.clear()
+    }
+  }
+
+  @Test
+  fun `MatchesViewModel handles midnight day rollover with pending reconnect recovery and in foreground without active matches`() = runTest {
+    val day1 = MatchDay(2026, 12, 24)
+    val day2 = MatchDay(2026, 12, 25)
+    val day3 = MatchDay(2026, 12, 26)
+    var currentDay = day1
+    var nowMs = 10_000L
+    val dayCalls = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+    val onlineFlow = MutableStateFlow(true)
+    val observer = object : ConnectivityObserver {
+      override fun isOnline(): Boolean = onlineFlow.value
+      override fun observeIsOnline(): Flow<Boolean> = onlineFlow
+    }
+
+    val stubApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        val url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/scoreboard?dates=$dates"
+        val body = when (dates) {
+          day1.toApiDateParam() -> {
+            dayCalls.computeIfAbsent(dates) { java.util.concurrent.atomic.AtomicInteger(0) }.incrementAndGet()
+            scoreboardWithEvent("m_day1", "1", "0", "post", "STATUS_FULL_TIME", "FT")
+          }
+          day2.toApiDateParam() -> {
+            dayCalls.computeIfAbsent(dates) { java.util.concurrent.atomic.AtomicInteger(0) }.incrementAndGet()
+            scoreboardWithEvent("m_day2", "0", "0", "post", "STATUS_FULL_TIME", "FT")
+          }
+          day3.toApiDateParam() -> {
+            dayCalls.computeIfAbsent(dates) { java.util.concurrent.atomic.AtomicInteger(0) }.incrementAndGet()
+            scoreboardWithEvent("m_day3", "0", "0", "post", "STATUS_FULL_TIME", "FT")
+          }
+          else -> EspnScoreboardResponse()
+        }
+        val req = okhttp3.Request.Builder().url(url).build()
+        val okResp = okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+          .receivedResponseAtMillis(nowMs)
+          .networkResponse(okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK").receivedResponseAtMillis(nowMs).build()).build()
+        return retrofit2.Response.success(body, okResp)
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) = retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) = retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = stubApi, scores365Api = null, rawApi = rawApi, clock = { nowMs })
+    val store = ViewModelStore()
+    val vm = MatchesViewModel(
+      repository = repo,
+      preferencesRepository = createTestPreferencesRepo(backgroundScope),
+      connectivityObserver = observer,
+      todayProvider = { currentDay },
+    )
+    store.put("rollover_vm", vm)
+    try {
+      val s1 = vm.screenState.first { it.uiState is MatchesUiState.Success }
+      assertEquals(day1, s1.selectedDate)
+
+      // Pre-warm day2 cache so rollover refresh MUST NOT be skipped when combined with reconnect recovery
+      repo.getMatchesForDate(day2, forceRefresh = true).getOrThrow()
+      val preDay2Calls = dayCalls[day2.toApiDateParam()]?.get() ?: 0
+
+      // Background + offline -> midnight rollover to day2 -> online reconnect in background -> return foreground
+      vm.setForegroundActive(false)
+      onlineFlow.value = false
+      advanceTimeBy(400L)
+      runCurrent()
+
+      currentDay = day2
+      nowMs = 20_000L
+      onlineFlow.value = true
+      advanceTimeBy(400L)
+      runCurrent()
+
+      vm.setForegroundActive(true)
+      val s2 = vm.screenState.first { state ->
+        state.selectedDate == day2 &&
+          (state.uiState as? MatchesUiState.Success)?.leagueGroups?.flatMap { it.matches }?.any { it.id == "m_day2" } == true
+      }
+      assertEquals(day2, s2.selectedDate)
+      assertTrue("Day rollover + pending reconnect must force-refresh day2", (dayCalls[day2.toApiDateParam()]?.get() ?: 0) > preDay2Calls)
+
+      // Continuous foreground rollover to day3 with NO active (LIVE/SUSPENDED) matches
+      currentDay = day3
+      nowMs = 70_000L
+      advanceTimeBy(46_000L)
+      val s3 = vm.screenState.first { state ->
+        state.selectedDate == day3 &&
+          (state.uiState as? MatchesUiState.Success)?.leagueGroups?.flatMap { it.matches }?.any { it.id == "m_day3" } == true
+      }
+      assertEquals(day3, s3.selectedDate)
+      assertEquals(1, dayCalls[day3.toApiDateParam()]?.get() ?: 0)
+    } finally {
+      store.clear()
     }
   }
 }

@@ -56,6 +56,18 @@ import com.example.data.remote.EspnTeamScheduleHeaderDto
 import com.example.data.remote.EspnTeamScheduleResponse
 import com.example.data.remote.EspnVenueDto
 import com.example.data.remote.EspnWeekDto
+import com.example.data.remote.FetchSource
+import com.example.data.remote.ResponseMeta
+import com.example.domain.model.MatchDetailData
+import com.example.domain.model.MatchItem
+import com.example.domain.model.TeamInfo
+import com.example.domain.model.formatLiveClockWithSeconds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.yield
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import com.example.data.remote.Scores365AbsenceDetailDto
 import com.example.data.remote.Scores365AllScoresResponse
 import com.example.data.remote.Scores365Api
@@ -1044,7 +1056,28 @@ class FootballRepositoryTest {
         EspnStandingsResponse()
     }
 
-    val repo = FootballRepository(api = api, scores365Api = null)
+    var currentFetchTs = 1_000L
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) =
+        retrofitRawResponse(
+          body = api.getScoreboard(league, dates),
+          networkCode = 200,
+          networkTs = currentFetchTs,
+        )
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+    val repo = FootballRepository(
+      api = api,
+      scores365Api = null,
+      rawApi = rawApi,
+    )
     val day = MatchDay(2026, 12, 5)
     val matches = repo.getMatchesForDate(day).getOrThrow()
 
@@ -1057,6 +1090,7 @@ class FootballRepositoryTest {
     assertEquals("دوري روشن السعودي", matches[1].leagueArabicName)
 
     liveScore = "2"
+    currentFetchTs = 2_000L
     val refreshed = repo.refreshLiveMatches(day).getOrThrow()
     assertEquals(listOf("all", "all"), requestedLeagues)
     assertEquals(2, refreshed.first { it.id == "all_1" }.homeTeam.score)
@@ -3755,5 +3789,2633 @@ class FootballRepositoryTest {
 
     val halfTime = liveRegular.copy(minuteDisplay = "استراحة")
     assertEquals("استراحة", com.example.domain.model.formatLiveClockWithSeconds(halfTime, t0 + 15_000L))
+  }
+
+  @Test
+  fun `mergeMatchItem preserves fresher state and more specific league without overwriting valid fields`() {
+    val repo = FootballRepository(
+      api = object : EspnSoccerApi {
+        override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+        override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+        override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+        override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+        override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+      },
+      scores365Api = null,
+      enableLaunchCacheWarming = false,
+    )
+
+    fun makeMatch(
+      slug: String = "eng.1",
+      leagueName: String = "Premier League",
+      status: MatchStatus = MatchStatus.LIVE,
+      homeScore: Int? = 1,
+      awayScore: Int? = 0,
+      homeWinner: Boolean = false,
+      awayWinner: Boolean = false,
+      minute: String = "40'",
+      clockSec: Int? = 2400,
+      clockFetchedAt: Long = 1000L,
+      fetchedAtMs: Long = 1000L,
+      venue: String? = "Anfield",
+      logo: String? = "https://cdn.example/pl.png",
+      homeLogo: String? = "https://cdn.example/h.png",
+      events: List<MatchEvent> = emptyList(),
+    ) = com.example.domain.model.MatchItem(
+      id = "m_merge_1",
+      leagueSlug = slug,
+      leagueName = leagueName,
+      leagueArabicName = if (slug == "all") "مباريات" else "الدوري الإنجليزي",
+      leagueLogoUrl = logo,
+      dateIso = "2026-12-21T17:00Z",
+      epochMillis = 1_797_872_400_000L,
+      kickoffTimeFormatted = "08:00 مساءً",
+      status = status,
+      statusCode = status.name,
+      minuteDisplay = minute,
+      venueName = venue,
+      venueCity = "Liverpool",
+      homeTeam = com.example.domain.model.TeamInfo("1", "Liverpool", "ليفربول", "LIV", homeLogo, homeScore, homeWinner, "10-2-1"),
+      awayTeam = com.example.domain.model.TeamInfo("2", "Arsenal", "أرسنال", "ARS", "https://cdn.example/a.png", awayScore, awayWinner, "9-3-1"),
+      keyEvents = events,
+      liveClockSeconds = clockSec,
+      clockFetchedAtMs = clockFetchedAt,
+      fetchedAtMs = fetchedAtMs,
+    )
+
+    // 1. Older vs newer live data (same specificity): newer fetchedAtMs & clock win.
+    val older = makeMatch(homeScore = 1, awayScore = 0, minute = "40'", clockSec = 2400, clockFetchedAt = 1000L, fetchedAtMs = 1000L)
+    val newer = makeMatch(homeScore = 2, awayScore = 1, minute = "65'", clockSec = 3900, clockFetchedAt = 2000L, fetchedAtMs = 2000L)
+    val mergedNewer = repo.mergeMatchItem(existing = older, incoming = newer)
+    assertEquals(2, mergedNewer.homeTeam.score)
+    assertEquals(1, mergedNewer.awayTeam.score)
+    assertEquals("65'", mergedNewer.minuteDisplay)
+    assertEquals(3900, mergedNewer.liveClockSeconds)
+
+    // 2. Newer existing vs older incoming arriving later: older must NOT overwrite newer.
+    val mergedNoRegress = repo.mergeMatchItem(existing = newer, incoming = older)
+    assertEquals(2, mergedNoRegress.homeTeam.score)
+    assertEquals("65'", mergedNoRegress.minuteDisplay)
+    assertEquals(3900, mergedNoRegress.liveClockSeconds)
+
+    // 3. Specific league vs generic league: keep specific league metadata.
+    val genericLeague = makeMatch(slug = "all", leagueName = "all", logo = null)
+    val specificLeague = makeMatch(slug = "eng.1", leagueName = "Premier League")
+    val mergedLeague = repo.mergeMatchItem(existing = genericLeague, incoming = specificLeague)
+    assertEquals("eng.1", mergedLeague.leagueSlug)
+    assertEquals("الدوري الإنجليزي", mergedLeague.leagueArabicName)
+
+    // 4. Conflict: specific league on OLDER record + generic league on FRESHER FINISHED record (explicit fetchedAtMs).
+    val olderSpecific = makeMatch(slug = "eng.1", status = MatchStatus.LIVE, homeScore = 1, awayScore = 0, minute = "88'", clockFetchedAt = 1000L, fetchedAtMs = 1000L)
+    val newerGeneric = makeMatch(slug = "all", leagueName = "all", status = MatchStatus.FINISHED, homeScore = 2, awayScore = 0, minute = "انتهت", clockSec = null, clockFetchedAt = 0L, fetchedAtMs = 2000L, logo = null)
+    val mergedConflict = repo.mergeMatchItem(existing = olderSpecific, incoming = newerGeneric)
+    assertEquals("eng.1", mergedConflict.leagueSlug)
+    assertEquals("https://cdn.example/pl.png", mergedConflict.leagueLogoUrl)
+    assertEquals(MatchStatus.FINISHED, mergedConflict.status)
+    assertEquals(2, mergedConflict.homeTeam.score)
+    assertEquals("انتهت", mergedConflict.minuteDisplay)
+
+    // 5. Missing/null fields in newer response must preserve existing valid fields and atomic complete score.
+    val withMetadata = makeMatch(venue = "Anfield", homeLogo = "https://cdn.example/h.png", clockSec = 2400, clockFetchedAt = 1000L, fetchedAtMs = 1000L)
+    val incompleteNewer = makeMatch(venue = null, homeLogo = null, homeScore = null, awayScore = null, clockSec = 3000, clockFetchedAt = 2000L, fetchedAtMs = 2000L, minute = "50'")
+    val mergedPreserved = repo.mergeMatchItem(existing = withMetadata, incoming = incompleteNewer)
+    assertEquals("50'", mergedPreserved.minuteDisplay)
+    assertEquals("Anfield", mergedPreserved.venueName)
+    assertEquals("https://cdn.example/h.png", mergedPreserved.homeTeam.logoUrl)
+    assertEquals(1, mergedPreserved.homeTeam.score)
+    assertEquals(0, mergedPreserved.awayTeam.score)
+
+    // 6. Equal freshness signals: existing stays unchanged (arrival order ignored).
+    val first = makeMatch(homeScore = 1, awayScore = 0, minute = "50'", clockSec = 3000, clockFetchedAt = 2000L, fetchedAtMs = 2000L)
+    val second = makeMatch(homeScore = 1, awayScore = 1, minute = "50'", clockSec = 3000, clockFetchedAt = 2000L, fetchedAtMs = 2000L)
+    val mergedEqual = repo.mergeMatchItem(existing = first, incoming = second)
+    assertEquals(first, mergedEqual)
+
+    // 7. Old FINISHED vs newer FINISHED with score correction (VAR overturn).
+    val oldFin = makeMatch(status = MatchStatus.FINISHED, homeScore = 2, awayScore = 1, homeWinner = true, minute = "انتهت", clockSec = null, clockFetchedAt = 0L, fetchedAtMs = 1000L)
+    val newFin = makeMatch(status = MatchStatus.FINISHED, homeScore = 1, awayScore = 1, homeWinner = false, minute = "انتهت", clockSec = null, clockFetchedAt = 0L, fetchedAtMs = 2000L)
+    val mergedFin = repo.mergeMatchItem(existing = oldFin, incoming = newFin)
+    assertEquals(1, mergedFin.homeTeam.score)
+    assertEquals(1, mergedFin.awayTeam.score)
+    assertFalse(mergedFin.homeTeam.isWinner)
+
+    // 8. Old FINISHED vs newer LIVE with reliable timestamp: FINISHED must NOT beat fresher LIVE.
+    val staleFin = makeMatch(status = MatchStatus.FINISHED, homeScore = 2, awayScore = 1, minute = "انتهت", clockSec = null, clockFetchedAt = 0L, fetchedAtMs = 1000L)
+    val fresherLive = makeMatch(status = MatchStatus.LIVE, homeScore = 2, awayScore = 2, minute = "90+4'", clockSec = 5640, clockFetchedAt = 2500L, fetchedAtMs = 2500L)
+    val mergedFinToLive = repo.mergeMatchItem(existing = staleFin, incoming = fresherLive)
+    assertEquals(MatchStatus.LIVE, mergedFinToLive.status)
+    assertEquals(2, mergedFinToLive.homeTeam.score)
+    assertEquals(2, mergedFinToLive.awayTeam.score)
+
+    // 9. POSTPONED vs newer rescheduled UPCOMING (must clear stale score and switch status).
+    val postponed = makeMatch(status = MatchStatus.POSTPONED, homeScore = null, awayScore = null, minute = "مؤجلة", clockSec = null, clockFetchedAt = 0L, fetchedAtMs = 1000L)
+    val rescheduled = makeMatch(status = MatchStatus.UPCOMING, homeScore = null, awayScore = null, minute = "09:00 مساءً", clockSec = null, clockFetchedAt = 0L, fetchedAtMs = 2000L)
+    val mergedRescheduled = repo.mergeMatchItem(existing = postponed, incoming = rescheduled)
+    assertEquals(MatchStatus.UPCOMING, mergedRescheduled.status)
+    assertEquals(null, mergedRescheduled.homeTeam.score)
+    assertEquals(null, mergedRescheduled.awayTeam.score)
+
+    // 10. LIVE vs newer POSTPONED with reliable timestamp (must switch and clear score).
+    val liveWithScore = makeMatch(status = MatchStatus.LIVE, homeScore = 1, awayScore = 0, minute = "15'", clockSec = 900, clockFetchedAt = 1000L, fetchedAtMs = 1000L)
+    val newerPostponed = makeMatch(status = MatchStatus.POSTPONED, homeScore = null, awayScore = null, minute = "مؤجلة", clockSec = null, clockFetchedAt = 0L, fetchedAtMs = 2000L)
+    val mergedLiveToPostponed = repo.mergeMatchItem(existing = liveWithScore, incoming = newerPostponed)
+    assertEquals(MatchStatus.POSTPONED, mergedLiveToPostponed.status)
+    assertEquals(null, mergedLiveToPostponed.homeTeam.score)
+    assertEquals(null, mergedLiveToPostponed.awayTeam.score)
+
+    // 11. Newer update with clock rolled back (e.g., referee clock adjustment 46' -> 45').
+    val beforeRollback = makeMatch(status = MatchStatus.LIVE, minute = "46'", clockSec = 2760, clockFetchedAt = 1000L, fetchedAtMs = 1000L)
+    val afterRollback = makeMatch(status = MatchStatus.LIVE, minute = "45'", clockSec = 2700, clockFetchedAt = 2000L, fetchedAtMs = 2000L)
+    val mergedRollback = repo.mergeMatchItem(existing = beforeRollback, incoming = afterRollback)
+    assertEquals(2700, mergedRollback.liveClockSeconds)
+    assertEquals("45'", mergedRollback.minuteDisplay)
+    assertEquals(2000L, mergedRollback.clockFetchedAtMs)
+
+    // 12. Prevent stale score leaking into newer UPCOMING match.
+    val staleLiveScore = makeMatch(status = MatchStatus.LIVE, homeScore = 3, awayScore = 1, homeWinner = true, clockSec = 3000, clockFetchedAt = 1000L, fetchedAtMs = 1000L)
+    val newerUpcoming = makeMatch(status = MatchStatus.UPCOMING, homeScore = null, awayScore = null, minute = "10:00 مساءً", clockSec = null, clockFetchedAt = 0L, fetchedAtMs = 2000L)
+    val mergedNoLeak = repo.mergeMatchItem(existing = staleLiveScore, incoming = newerUpcoming)
+    assertEquals(MatchStatus.UPCOMING, mergedNoLeak.status)
+    assertEquals(null, mergedNoLeak.homeTeam.score)
+    assertEquals(null, mergedNoLeak.awayTeam.score)
+    assertFalse(mergedNoLeak.homeTeam.isWinner)
+
+    // 13. Prevent hybrid score from mixing home of primary and away of secondary.
+    val baseComplete = makeMatch(status = MatchStatus.LIVE, homeScore = 1, awayScore = 0, homeWinner = true, clockSec = 2400, clockFetchedAt = 1000L, fetchedAtMs = 1000L)
+    val partialNewer = makeMatch(status = MatchStatus.LIVE, homeScore = 2, awayScore = null, homeWinner = false, clockSec = 3000, clockFetchedAt = 2000L, fetchedAtMs = 2000L)
+    val mergedAtomic = repo.mergeMatchItem(existing = baseComplete, incoming = partialNewer)
+    assertEquals(1, mergedAtomic.homeTeam.score)
+    assertEquals(0, mergedAtomic.awayTeam.score)
+    assertTrue(mergedAtomic.homeTeam.isWinner)
+
+    // 14. Two records with NO timestamps (indeterminate freshness): must NOT pick FINISHED over LIVE or use event count.
+    val noTsLive = makeMatch(status = MatchStatus.LIVE, homeScore = 1, awayScore = 0, minute = "70'", clockSec = null, clockFetchedAt = 0L, fetchedAtMs = 0L)
+    val noTsFin = makeMatch(
+      status = MatchStatus.FINISHED,
+      homeScore = 2,
+      awayScore = 0,
+      minute = "انتهت",
+      clockSec = null,
+      clockFetchedAt = 0L,
+      fetchedAtMs = 0L,
+      events = listOf(MatchEvent("ev1", "80'", MatchEventType.GOAL, "Player", null, true)),
+    )
+    val mergedIndeterminate = repo.mergeMatchItem(existing = noTsLive, incoming = noTsFin)
+    assertEquals(MatchStatus.LIVE, mergedIndeterminate.status)
+    assertEquals(1, mergedIndeterminate.homeTeam.score)
+    assertEquals(0, mergedIndeterminate.awayTeam.score)
+  }
+
+  @Test
+  fun `resolveMatchStatus separates postponed, canceled, abandoned, suspended, and unknown safely`() {
+    val repo = FootballRepository(
+      api = object : EspnSoccerApi {
+        override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+        override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+        override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+        override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+        override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+      },
+      scores365Api = null,
+      enableLaunchCacheWarming = false,
+    )
+
+    assertEquals(
+      MatchStatus.POSTPONED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_POSTPONED", state = "pre")),
+    )
+    assertEquals(
+      MatchStatus.CANCELED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_CANCELED", state = "post")),
+    )
+    assertEquals(
+      MatchStatus.CANCELED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_CANCELLED", state = "pre")),
+    )
+    assertEquals(
+      MatchStatus.ABANDONED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_ABANDONED", state = "post")),
+    )
+    assertEquals(
+      MatchStatus.SUSPENDED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_SUSPENDED", state = "in")),
+    )
+    assertEquals(
+      MatchStatus.SUSPENDED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_INTERRUPTED", state = "pre")),
+    )
+    assertEquals(
+      MatchStatus.LIVE,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_FIRST_HALF", state = "in")),
+    )
+    // state == "in" with conflicting detail text (non-authoritative name) stays LIVE.
+    assertEquals(
+      MatchStatus.LIVE,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_FIRST_HALF", state = "in", detail = "Canceled")),
+    )
+    assertEquals(
+      MatchStatus.FINISHED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_FULL_TIME", state = "post", completed = true)),
+    )
+    assertEquals(
+      MatchStatus.FINISHED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_FINAL", state = "")),
+    )
+    assertEquals(
+      MatchStatus.FINISHED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "", state = "", shortDetail = "PEN")),
+    )
+    assertEquals(
+      MatchStatus.FINISHED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "", state = "", shortDetail = "AP")),
+    )
+    assertEquals(
+      MatchStatus.UPCOMING,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_SCHEDULED", state = "pre")),
+    )
+    // SEMI-FINAL with empty state must NOT match FINAL substring.
+    assertEquals(
+      MatchStatus.UNKNOWN,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "", state = "", detail = "SEMI-FINAL")),
+    )
+    // Unknown status name with completed/post state resolves to FINISHED.
+    assertEquals(
+      MatchStatus.FINISHED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_UNKNOWN_CODE", state = "post")),
+    )
+    // Unknown status name with canceled detail must NOT become UPCOMING.
+    assertEquals(
+      MatchStatus.CANCELED,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_CUSTOM", state = "", detail = "Match Canceled")),
+    )
+    // Completely unknown status safely maps to UNKNOWN (never UPCOMING).
+    assertEquals(
+      MatchStatus.UNKNOWN,
+      repo.resolveMatchStatus(EspnStatusTypeDto(name = "STATUS_MYSTERY", state = "")),
+    )
+  }
+
+  @Test
+  fun `enrichLineupSourcesWith365Scores requires multi-signal match and blocks ambiguous or unsafe matches`() {
+    val repo = FootballRepository(
+      api = object : EspnSoccerApi {
+        override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+        override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+        override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+        override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+        override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+      },
+      scores365Api = null,
+      enableLaunchCacheWarming = false,
+    )
+
+    // 1. Two players sharing jersey #10: must match by exact full name, never mix them up.
+    val dupSources = listOf(
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("أحمد حسن", "10", "MID", true),
+        rawName = "Ahmed Hassan",
+        athleteId = "e1",
+        teamId = "teamA",
+      ),
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("كريم علي", "10", "FWD", true),
+        rawName = "Karim Ali",
+        athleteId = "e2",
+        teamId = "teamA",
+      ),
+    )
+    val dupRoot = mapOf(
+      1L to Scores365RootMemberDto(id = 1L, name = "كريم علي", nameForURL = "karim-ali", jerseyNumber = 10),
+      2L to Scores365RootMemberDto(id = 2L, name = "أحمد حسن", nameForURL = "ahmed-hassan", jerseyNumber = 10),
+    )
+    val dupComp = Scores365CompetitorDto(
+      id = 500L,
+      lineups = Scores365LineupsDto(
+        members = listOf(
+          Scores365LineupMemberDto(id = 1L, status = 1),
+          Scores365LineupMemberDto(id = 2L, status = 1),
+        ),
+      ),
+    )
+    val dupResult = repo.enrichLineupSourcesWith365Scores(dupSources, dupComp, dupRoot, expectedEspnTeamId = "teamA")
+    assertEquals("أحمد حسن", dupResult[0].name)
+    assertEquals("كريم علي", dupResult[1].name)
+
+    // 2. Player without jersey number matches confidently via exact Arabic normalized name.
+    val noJerseySources = listOf(
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("محمد صلاح", "-", "FWD", true),
+        rawName = "Mohamed Salah",
+        athleteId = "e3",
+        teamId = "teamA",
+      ),
+    )
+    val noJerseyRoot = mapOf(
+      3L to Scores365RootMemberDto(id = 3L, name = "مُحَمَّد صَلَاح", nameForURL = "mohammed-sallah", jerseyNumber = 11),
+    )
+    val noJerseyComp = Scores365CompetitorDto(
+      id = 500L,
+      lineups = Scores365LineupsDto(members = listOf(Scores365LineupMemberDto(id = 3L, status = 1))),
+    )
+    val noJerseyResult = repo.enrichLineupSourcesWith365Scores(noJerseySources, noJerseyComp, noJerseyRoot, expectedEspnTeamId = "teamA")
+    assertEquals("مُحَمَّد صَلَاح", noJerseyResult[0].name)
+    assertEquals("-", noJerseyResult[0].jersey)
+
+    // 3. Player from a DIFFERENT team with the same jersey must NOT be enriched.
+    val wrongTeamSources = listOf(
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("John Doe", "9", "FWD", true),
+        rawName = "John Doe",
+        athleteId = "e4",
+        teamId = "teamB",
+      ),
+    )
+    val wrongTeamRoot = mapOf(
+      4L to Scores365RootMemberDto(id = 4L, name = "جون دو", nameForURL = "john-doe", jerseyNumber = 9),
+    )
+    val wrongTeamComp = Scores365CompetitorDto(
+      id = 500L,
+      lineups = Scores365LineupsDto(members = listOf(Scores365LineupMemberDto(id = 4L, status = 1))),
+    )
+    val wrongTeamResult = repo.enrichLineupSourcesWith365Scores(wrongTeamSources, wrongTeamComp, wrongTeamRoot, expectedEspnTeamId = "teamA")
+    assertEquals("John Doe", wrongTeamResult[0].name)
+
+    // 4. Missing src.teamId must NOT silently bypass team verification.
+    val missingTeamSources = listOf(
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("John Doe", "9", "FWD", true),
+        rawName = "John Doe",
+        athleteId = "e4_missing",
+        teamId = null,
+      ),
+    )
+    val missingTeamResult = repo.enrichLineupSourcesWith365Scores(missingTeamSources, wrongTeamComp, wrongTeamRoot, expectedEspnTeamId = "teamA")
+    assertEquals("John Doe", missingTeamResult[0].name)
+
+    // 5. Same jersey number with different name must NOT match.
+    val unconfirmedSources = listOf(
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("Bruno Fernandes", "8", "MID", true),
+        rawName = "Bruno Fernandes",
+        athleteId = "e5",
+        teamId = "teamA",
+      ),
+    )
+    val unconfirmedRoot = mapOf(
+      5L to Scores365RootMemberDto(id = 5L, name = "أندريس إنييستا", nameForURL = "andres-iniesta", jerseyNumber = 8),
+    )
+    val unconfirmedComp = Scores365CompetitorDto(
+      id = 500L,
+      lineups = Scores365LineupsDto(members = listOf(Scores365LineupMemberDto(id = 5L, status = 1))),
+    )
+    val unconfirmedResult = repo.enrichLineupSourcesWith365Scores(unconfirmedSources, unconfirmedComp, unconfirmedRoot, expectedEspnTeamId = "teamA")
+    assertEquals("Bruno Fernandes", unconfirmedResult[0].name)
+
+    // 6. Exact same name with conflicting jersey number MUST be rejected without reliable ID.
+    val jerseyConflictSources = listOf(
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("Bruno Fernandes", "8", "MID", true),
+        rawName = "Bruno Fernandes",
+        athleteId = "e6",
+        teamId = "teamA",
+      ),
+    )
+    val jerseyConflictRoot = mapOf(
+      6L to Scores365RootMemberDto(id = 6L, name = "برونو فيرنانديز", nameForURL = "bruno-fernandes", jerseyNumber = 18),
+    )
+    val jerseyConflictComp = Scores365CompetitorDto(
+      id = 500L,
+      lineups = Scores365LineupsDto(members = listOf(Scores365LineupMemberDto(id = 6L, status = 1))),
+    )
+    val jerseyConflictResult = repo.enrichLineupSourcesWith365Scores(jerseyConflictSources, jerseyConflictComp, jerseyConflictRoot, expectedEspnTeamId = "teamA")
+    assertEquals("Bruno Fernandes", jerseyConflictResult[0].name)
+
+    // 7. Surname-only match (even with matching unique jersey) MUST be rejected.
+    val surnameOnlySources = listOf(
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("Bruno Fernandes", "8", "MID", true),
+        rawName = "Bruno Fernandes",
+        athleteId = "e7",
+        teamId = "teamA",
+      ),
+    )
+    val surnameOnlyRoot = mapOf(
+      7L to Scores365RootMemberDto(id = 7L, name = "ماتيوس فيرنانديز", nameForURL = "matheus-fernandes", jerseyNumber = 8),
+    )
+    val surnameOnlyComp = Scores365CompetitorDto(
+      id = 500L,
+      lineups = Scores365LineupsDto(members = listOf(Scores365LineupMemberDto(id = 7L, status = 1))),
+    )
+    val surnameOnlyResult = repo.enrichLineupSourcesWith365Scores(surnameOnlySources, surnameOnlyComp, surnameOnlyRoot, expectedEspnTeamId = "teamA")
+    assertEquals("Bruno Fernandes", surnameOnlyResult[0].name)
+
+    // 8. Two ESPN players competing equally for ONE 365Scores player: reverse ambiguity MUST reject both!
+    val twoEspnSources = listOf(
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("Alex Silva", "5", "DEF", true),
+        rawName = "Alex Silva",
+        athleteId = "e8a",
+        teamId = "teamA",
+      ),
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("Alex Silva", "5", "MID", true),
+        rawName = "Alex Silva",
+        athleteId = "e8b",
+        teamId = "teamA",
+      ),
+    )
+    val singleS365Root = mapOf(
+      8L to Scores365RootMemberDto(id = 8L, name = "أليكس سيلفا", nameForURL = "alex-silva", jerseyNumber = 5),
+    )
+    val singleS365Comp = Scores365CompetitorDto(
+      id = 500L,
+      lineups = Scores365LineupsDto(members = listOf(Scores365LineupMemberDto(id = 8L, status = 1))),
+    )
+    val reverseAmbigResult = repo.enrichLineupSourcesWith365Scores(twoEspnSources, singleS365Comp, singleS365Root, expectedEspnTeamId = "teamA")
+    assertEquals("Alex Silva", reverseAmbigResult[0].name)
+    assertEquals("Alex Silva", reverseAmbigResult[1].name)
+
+    // 9. One ESPN player competing equally against TWO 365Scores players: forward ambiguity MUST reject!
+    val oneEspnSources = listOf(
+      FootballRepository.EspnLineupSource(
+        player = MatchLineupPlayer("Alex Silva", "5", "DEF", true),
+        rawName = "Alex Silva",
+        athleteId = "e9",
+        teamId = "teamA",
+      ),
+    )
+    val twoS365Root = mapOf(
+      9L to Scores365RootMemberDto(id = 9L, name = "أليكس سيلفا 1", nameForURL = "alex-silva", jerseyNumber = 5),
+      10L to Scores365RootMemberDto(id = 10L, name = "أليكس سيلفا 2", nameForURL = "alex-silva", jerseyNumber = 5),
+    )
+    val twoS365Comp = Scores365CompetitorDto(
+      id = 500L,
+      lineups = Scores365LineupsDto(
+        members = listOf(
+          Scores365LineupMemberDto(id = 9L, status = 1),
+          Scores365LineupMemberDto(id = 10L, status = 1),
+        ),
+      ),
+    )
+    val forwardAmbigResult = repo.enrichLineupSourcesWith365Scores(oneEspnSources, twoS365Comp, twoS365Root, expectedEspnTeamId = "teamA")
+    assertEquals("Alex Silva", forwardAmbigResult[0].name)
+
+    // 10. Reliable player ID mapping resolves jersey/name differences safely.
+    val idMappedResult = repo.enrichLineupSourcesWith365Scores(
+      espnSources = jerseyConflictSources,
+      s365Comp = jerseyConflictComp,
+      s365RootById = jerseyConflictRoot,
+      expectedEspnTeamId = "teamA",
+      reliablePlayerIdMap = mapOf("e6" to 6L),
+    )
+    assertEquals("برونو فيرنانديز", idMappedResult[0].name)
+  }
+
+  @Test
+  fun `getMatchDetail returns failure instead of empty success when summary fails without cached detail`() = runTest {
+    var shouldFailSummary = false
+    val espnApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String): EspnScoreboardResponse {
+        return EspnScoreboardResponse(
+          events = listOf(
+            EspnEventDto(
+              id = "ev_detail_test",
+              date = "2026-12-21T17:00Z",
+              competitions = listOf(
+                EspnCompetitionDto(
+                  id = "ev_detail_test",
+                  date = "2026-12-21T17:00Z",
+                  status = EspnStatusDto(type = EspnStatusTypeDto(state = "in", name = "STATUS_FIRST_HALF")),
+                  competitors = listOf(
+                    EspnCompetitorDto(homeAway = "home", score = "1", team = EspnTeamDto(id = "10", displayName = "Team A")),
+                    EspnCompetitorDto(homeAway = "away", score = "0", team = EspnTeamDto(id = "20", displayName = "Team B")),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        )
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+
+      override suspend fun getMatchSummary(league: String, eventId: String): EspnMatchSummaryResponse {
+        if (shouldFailSummary) throw java.io.IOException("Summary unreachable")
+        return EspnMatchSummaryResponse(
+          header = EspnSummaryHeaderDto(
+            id = eventId,
+            league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+            competitions = listOf(
+              EspnCompetitionDto(
+                id = eventId,
+                date = "2026-12-21T17:00Z",
+                status = EspnStatusDto(type = EspnStatusTypeDto(state = "in", name = "STATUS_FIRST_HALF")),
+                competitors = listOf(
+                  EspnCompetitorDto(homeAway = "home", score = "1", team = EspnTeamDto(id = "10", displayName = "Team A")),
+                  EspnCompetitorDto(homeAway = "away", score = "0", team = EspnTeamDto(id = "20", displayName = "Team B")),
+                ),
+              ),
+            ),
+          ),
+          gameInfo = EspnGameInfoDto(attendance = 52000),
+        )
+      }
+
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+    }
+
+    val repo = FootballRepository(api = espnApi, scores365Api = null, enableLaunchCacheWarming = false)
+
+    // Populate ONLY basic match cache via scoreboard (no detail cached yet).
+    val dayRes = repo.getMatchesForDate(MatchDay(2026, 12, 21), forceRefresh = true)
+    assertTrue(dayRes.isSuccess)
+    org.junit.Assert.assertNotNull(repo.getCachedMatch("ev_detail_test"))
+
+    // 1. Fail summary with NO cached detail (even though basic match exists): MUST return failure.
+    shouldFailSummary = true
+    val failNoCache = repo.getMatchDetail("eng.1", "ev_detail_test", forceRefresh = false)
+    assertTrue(failNoCache.isFailure)
+    // Basic match cache must still remain intact for header preview.
+    org.junit.Assert.assertNotNull(repo.getCachedMatch("ev_detail_test"))
+
+    // 2. Succeed summary: returns real detail and caches it.
+    shouldFailSummary = false
+    val ok = repo.getMatchDetail("eng.1", "ev_detail_test", forceRefresh = true)
+    assertTrue(ok.isSuccess)
+    assertEquals("52,000", ok.getOrThrow().attendance)
+
+    // 3. Fail summary WITH cached detail (non-forced): returns cached detail.
+    shouldFailSummary = true
+    val failWithCache = repo.getMatchDetail("eng.1", "ev_detail_test", forceRefresh = false)
+    assertTrue(failWithCache.isSuccess)
+    assertEquals("52,000", failWithCache.getOrThrow().attendance)
+  }
+
+  private fun buildScoreboardEvent(
+    eventId: String = "ev_ts_1",
+    homeScore: String = "1",
+    awayScore: String = "0",
+    state: String = "in",
+    statusName: String = "STATUS_FIRST_HALF",
+    displayClock: String = "40'",
+    clock: Double = 2400.0,
+    leagueSlug: String? = null,
+    leagueName: String? = null,
+    leagueId: String? = null,
+  ): EspnScoreboardResponse {
+    val leagueDto = if (leagueSlug != null || leagueName != null || leagueId != null) {
+      EspnLeagueDto(id = leagueId, name = leagueName, slug = leagueSlug)
+    } else {
+      null
+    }
+    return EspnScoreboardResponse(
+      leagues = listOfNotNull(leagueDto),
+      events = listOf(
+        EspnEventDto(
+          id = eventId,
+          date = "2026-12-21T17:00Z",
+          competitions = listOf(
+            EspnCompetitionDto(
+              id = eventId,
+              date = "2026-12-21T17:00Z",
+              status = EspnStatusDto(
+                clock = clock,
+                displayClock = displayClock,
+                type = EspnStatusTypeDto(state = state, name = statusName),
+              ),
+              competitors = listOf(
+                EspnCompetitorDto(homeAway = "home", score = homeScore, team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+                EspnCompetitorDto(homeAway = "away", score = awayScore, team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+              ),
+              league = leagueDto,
+            ),
+          ),
+        ),
+      ),
+    )
+  }
+
+  private fun <T> retrofitRawResponse(
+    body: T,
+    url: String = "https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates=20261221",
+    networkCode: Int? = 200,
+    networkTs: Long? = null,
+    cacheTs: Long? = null,
+    cacheDateHeader: String? = null,
+  ): retrofit2.Response<T> {
+    val req = okhttp3.Request.Builder().url(url).build()
+    val builder = okhttp3.Response.Builder()
+      .request(req)
+      .protocol(okhttp3.Protocol.HTTP_1_1)
+      .code(200)
+      .message("OK")
+      .body("{}".toResponseBody(null))
+    if (networkCode != null && networkTs != null) {
+      builder.networkResponse(
+        okhttp3.Response.Builder()
+          .request(req)
+          .protocol(okhttp3.Protocol.HTTP_1_1)
+          .code(networkCode)
+          .message(if (networkCode == 304) "Not Modified" else "OK")
+          .receivedResponseAtMillis(networkTs)
+          .build(),
+      )
+      if (networkCode != 304) {
+        builder.receivedResponseAtMillis(networkTs)
+      }
+    }
+    if (cacheTs != null || cacheDateHeader != null) {
+      val cb = okhttp3.Response.Builder()
+        .request(req)
+        .protocol(okhttp3.Protocol.HTTP_1_1)
+        .code(200)
+        .message("OK")
+      if (cacheTs != null) cb.receivedResponseAtMillis(cacheTs)
+      if (cacheDateHeader != null) cb.header("Date", cacheDateHeader)
+      builder.cacheResponse(cb.build())
+    }
+    return retrofit2.Response.success(body, builder.build())
+  }
+
+  private fun buildRealRetrofitRawApi(client: okhttp3.OkHttpClient): com.example.data.remote.EspnSoccerRawApi =
+    retrofit2.Retrofit.Builder()
+      .baseUrl("https://site.api.espn.com/")
+      .client(client)
+      .addConverterFactory(retrofit2.converter.moshi.MoshiConverterFactory.create(NetworkModule.espnMoshi))
+      .build()
+      .create(com.example.data.remote.EspnSoccerRawApi::class.java)
+
+  private fun scoreboardJson(
+    eventId: String = "ev_ts_1",
+    homeScore: String,
+    awayScore: String,
+    state: String = "in",
+    statusName: String = "STATUS_FIRST_HALF",
+    displayClock: String = "40'",
+    clock: Double = 2400.0,
+    leagueSlug: String = "eng.1",
+    leagueName: String = "Premier League",
+    leagueId: String = "23",
+  ): String = """
+    {
+      "leagues": [{"id":"$leagueId","name":"$leagueName","slug":"$leagueSlug"}],
+      "events": [{
+        "id":"$eventId",
+        "date":"2026-12-21T17:00Z",
+        "competitions":[{
+          "id":"$eventId",
+          "date":"2026-12-21T17:00Z",
+          "status":{"clock":$clock,"displayClock":"$displayClock","type":{"state":"$state","name":"$statusName"}},
+          "competitors":[
+            {"homeAway":"home","score":"$homeScore","team":{"id":"10","displayName":"Arsenal"}},
+            {"homeAway":"away","score":"$awayScore","team":{"id":"20","displayName":"Chelsea"}}
+          ],
+          "league":{"id":"$leagueId","name":"$leagueName","slug":"$leagueSlug"}
+        }]
+      }]
+    }
+  """.trimIndent()
+
+  @Test
+  fun `concurrent same-URL requests via real OkHttp and Retrofit never swap metadata in either completion order`() = runTest {
+    val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    suspend fun runInterleaved(staleFinishesFirst: Boolean) {
+      val reqCounter = java.util.concurrent.atomic.AtomicInteger(0)
+      val bothEntered = java.util.concurrent.CountDownLatch(2)
+      val firstFinished = java.util.concurrent.CountDownLatch(1)
+
+      val client = okhttp3.OkHttpClient.Builder()
+        .addInterceptor { chain ->
+          val idx = reqCounter.incrementAndGet()
+          bothEntered.countDown()
+          assertTrue(bothEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+          val isStale = (idx == 1)
+          if (staleFinishesFirst && !isStale) {
+            assertTrue(firstFinished.await(5, java.util.concurrent.TimeUnit.SECONDS))
+          } else if (!staleFinishesFirst && isStale) {
+            assertTrue(firstFinished.await(5, java.util.concurrent.TimeUnit.SECONDS))
+          }
+
+          val req = chain.request()
+          val resp = if (isStale) {
+            okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body(scoreboardJson(homeScore = "1", awayScore = "0").toResponseBody(jsonMediaType))
+              .cacheResponse(
+                okhttp3.Response.Builder()
+                  .request(req)
+                  .protocol(okhttp3.Protocol.HTTP_1_1)
+                  .code(200)
+                  .message("OK")
+                  .receivedResponseAtMillis(10_000L)
+                  .build(),
+              )
+              .build()
+          } else {
+            okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body(scoreboardJson(homeScore = "2", awayScore = "0").toResponseBody(jsonMediaType))
+              .receivedResponseAtMillis(20_000L)
+              .networkResponse(
+                okhttp3.Response.Builder()
+                  .request(req)
+                  .protocol(okhttp3.Protocol.HTTP_1_1)
+                  .code(200)
+                  .message("OK")
+                  .receivedResponseAtMillis(20_000L)
+                  .build(),
+              )
+              .build()
+          }
+
+          if ((staleFinishesFirst && isStale) || (!staleFinishesFirst && !isStale)) {
+            firstFinished.countDown()
+          }
+          resp
+        }
+        .build()
+
+      val rawApi = buildRealRetrofitRawApi(client)
+      val (resA, resB) = kotlinx.coroutines.coroutineScope {
+        val a = async(kotlinx.coroutines.Dispatchers.IO) {
+          rawApi.getScoreboard("all", "20261221")
+        }
+        val b = async(kotlinx.coroutines.Dispatchers.IO) {
+          rawApi.getScoreboard("all", "20261221")
+        }
+        a.await() to b.await()
+      }
+
+      val results = listOf(resA, resB).associateBy {
+        it.body()!!.events!!.first().competitions!!.first().competitors!!.first { c -> c.homeAway == "home" }.score
+      }
+      val staleMeta = NetworkModule.extractResponseMeta(results.getValue("1").raw())
+      val freshMeta = NetworkModule.extractResponseMeta(results.getValue("2").raw())
+
+      assertEquals(FetchSource.HTTP_CACHE, staleMeta.source)
+      assertEquals(10_000L, staleMeta.fetchedAtMs)
+      assertEquals(FetchSource.NETWORK, freshMeta.source)
+      assertEquals(20_000L, freshMeta.fetchedAtMs)
+    }
+
+    // 1. Stale HTTP_CACHE completes before fresh NETWORK.
+    runInterleaved(staleFinishesFirst = true)
+    // 2. Reverse order: fresh NETWORK completes before stale HTTP_CACHE.
+    runInterleaved(staleFinishesFirst = false)
+  }
+
+  @Test
+  fun `HTTP 304 revalidation with real OkHttp disk cache does not grant fake freshness`() = runTest {
+    val cacheDir = java.nio.file.Files.createTempDirectory("malaeb_304_test").toFile()
+    val networkHits = java.util.concurrent.atomic.AtomicInteger(0)
+    val observedIfNoneMatch = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    val bodyBytes = scoreboardJson(homeScore = "1", awayScore = "0").toByteArray(Charsets.UTF_8)
+    val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext("/") { exchange ->
+      val hit = networkHits.incrementAndGet()
+      if (hit == 1) {
+        exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+        exchange.responseHeaders.add("ETag", "\"v1\"")
+        exchange.responseHeaders.add("Cache-Control", "max-age=0")
+        exchange.sendResponseHeaders(200, bodyBytes.size.toLong())
+        exchange.responseBody.use { it.write(bodyBytes) }
+      } else {
+        observedIfNoneMatch.set(exchange.requestHeaders.getFirst("If-None-Match"))
+        exchange.responseHeaders.add("ETag", "\"v1\"")
+        exchange.responseHeaders.add("Date", "Wed, 21 Dec 2033 23:00:00 GMT")
+        exchange.sendResponseHeaders(304, -1)
+        exchange.close()
+      }
+    }
+    server.start()
+    try {
+      val baseUrl = "http://127.0.0.1:${server.address.port}/"
+      val client = okhttp3.OkHttpClient.Builder()
+        .cache(okhttp3.Cache(cacheDir, 2L * 1024L * 1024L))
+        .build()
+
+      val rawApi = retrofit2.Retrofit.Builder()
+        .baseUrl(baseUrl)
+        .client(client)
+        .addConverterFactory(retrofit2.converter.moshi.MoshiConverterFactory.create(NetworkModule.espnMoshi))
+        .build()
+        .create(com.example.data.remote.EspnSoccerRawApi::class.java)
+
+      val firstResp = rawApi.getScoreboard("all", "20261221")
+      val firstMeta = NetworkModule.extractResponseMeta(firstResp.raw())
+      assertEquals(FetchSource.NETWORK, firstMeta.source)
+      assertTrue(firstMeta.fetchedAtMs > 0L)
+
+      Thread.sleep(25L)
+      val secondResp = rawApi.getScoreboard("all", "20261221")
+      val secondMeta = NetworkModule.extractResponseMeta(secondResp.raw())
+      assertEquals(2, networkHits.get())
+      assertEquals("\"v1\"", observedIfNoneMatch.get())
+      assertEquals(FetchSource.HTTP_CACHE, secondMeta.source)
+      assertTrue(secondMeta.isRevalidated304)
+      // Must preserve the original cached body's received timestamp (never jump to 2033 Date header or new network time).
+      assertEquals(firstMeta.fetchedAtMs, secondMeta.fetchedAtMs)
+
+      // Pure 304 without cacheResponse.receivedResponseAtMillis + future Date header must return 0L.
+      val noCacheTs304 = retrofitRawResponse(
+        body = EspnScoreboardResponse(),
+        networkCode = 304,
+        networkTs = 999_999L,
+        cacheTs = null,
+        cacheDateHeader = "Wed, 21 Dec 2033 23:00:00 GMT",
+      )
+      val noCacheTsMeta = NetworkModule.extractResponseMeta(noCacheTs304.raw())
+      assertEquals(0L, noCacheTsMeta.fetchedAtMs)
+      assertTrue(noCacheTsMeta.isRevalidated304)
+    } finally {
+      server.stop(0)
+      cacheDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `rawScoreboardCache never regresses when late stale response arrives and rejects negative clock age`() = runTest {
+    val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    val todayHits = java.util.concurrent.atomic.AtomicInteger(0)
+    val staleEntered = java.util.concurrent.CountDownLatch(1)
+    val freshStored = java.util.concurrent.CountDownLatch(1)
+    var fakeNow = 25_000L
+
+    val client = okhttp3.OkHttpClient.Builder()
+      .addInterceptor { chain ->
+        val req = chain.request()
+        if (req.url.queryParameter("dates") != "20261221") {
+          return@addInterceptor okhttp3.Response.Builder()
+            .request(req)
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body("""{"leagues":[],"events":[]}""".toResponseBody(jsonMediaType))
+            .receivedResponseAtMillis(20_000L)
+            .networkResponse(
+              okhttp3.Response.Builder()
+                .request(req)
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .receivedResponseAtMillis(20_000L)
+                .build(),
+            )
+            .build()
+        }
+        val idx = todayHits.incrementAndGet()
+        when (idx) {
+          1 -> {
+            // Stale HTTP_CACHE (1-0 @ 10_000L) enters first, then waits until fresh (2-0 @ 20_000L) has written cache.
+            staleEntered.countDown()
+            assertTrue(freshStored.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body(scoreboardJson(homeScore = "1", awayScore = "0").toResponseBody(jsonMediaType))
+              .cacheResponse(
+                okhttp3.Response.Builder()
+                  .request(req)
+                  .protocol(okhttp3.Protocol.HTTP_1_1)
+                  .code(200)
+                  .message("OK")
+                  .receivedResponseAtMillis(10_000L)
+                  .build(),
+              )
+              .build()
+          }
+          2 -> {
+            okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body(scoreboardJson(homeScore = "2", awayScore = "0").toResponseBody(jsonMediaType))
+              .receivedResponseAtMillis(20_000L)
+              .networkResponse(
+                okhttp3.Response.Builder()
+                  .request(req)
+                  .protocol(okhttp3.Protocol.HTTP_1_1)
+                  .code(200)
+                  .message("OK")
+                  .receivedResponseAtMillis(20_000L)
+                  .build(),
+              )
+              .build()
+          }
+          else -> {
+            // Post-rollback refetch: proves fetchScoreboardCoalesced rejected negative clock age and refetched.
+            okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body(scoreboardJson(homeScore = "3", awayScore = "0").toResponseBody(jsonMediaType))
+              .receivedResponseAtMillis(30_000L)
+              .networkResponse(
+                okhttp3.Response.Builder()
+                  .request(req)
+                  .protocol(okhttp3.Protocol.HTTP_1_1)
+                  .code(200)
+                  .message("OK")
+                  .receivedResponseAtMillis(30_000L)
+                  .build(),
+              )
+              .build()
+          }
+        }
+      }
+      .build()
+
+    val repo = FootballRepository(
+      api = FakeEspnSoccerApi(),
+      scores365Api = null,
+      rawApi = buildRealRetrofitRawApi(client),
+      clock = { fakeNow },
+    )
+    val day = MatchDay(2026, 12, 21)
+
+    // Launch staleJob first, wait until it enters the interceptor, then launch uncoalesced freshJob.
+    kotlinx.coroutines.coroutineScope {
+      val staleJob = async(kotlinx.coroutines.Dispatchers.IO) {
+        repo.getMatchesForDate(day, forceRefresh = true)
+      }
+      assertTrue(staleEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+      val freshJob = async(kotlinx.coroutines.Dispatchers.IO) {
+        val res = repo.getMatchesForDate(day, forceRefresh = true)
+        freshStored.countDown()
+        res
+      }
+      val freshRes = freshJob.await().getOrThrow().single()
+      val staleRes = staleJob.await().getOrThrow().single()
+      assertEquals(2, freshRes.homeTeam.score)
+      assertEquals(20_000L, freshRes.fetchedAtMs)
+      // getMatchesForDate now returns the final merged cached list so callers never receive rejected stale data.
+      assertEquals(2, staleRes.homeTeam.score)
+      assertEquals(20_000L, staleRes.fetchedAtMs)
+    }
+
+    // Subsequent read from rawScoreboardCache via getLiveMatches(forceRefresh = false) MUST hit cache for today (no refetch) and still see 2-0 @ 20_000L.
+    val hitsBeforeCachedRead = todayHits.get()
+    assertEquals(2, hitsBeforeCachedRead)
+    val cachedLive = repo.getLiveMatches(forceRefresh = false, referenceToday = day).getOrThrow().single()
+    assertEquals(hitsBeforeCachedRead, todayHits.get())
+    assertEquals(2, cachedLive.homeTeam.score)
+    assertEquals(20_000L, cachedLive.fetchedAtMs)
+
+    // Clock rollback: fakeNow < cachedAtMs MUST invalidate TTL in both isDateCacheFresh and fetchScoreboardCoalesced.
+    fakeNow = 5_000L
+    assertFalse(repo.isDateCacheFresh(day))
+    val refetchedAfterRollback = repo.getMatchesForDate(day, forceRefresh = false).getOrThrow().single()
+    assertEquals(hitsBeforeCachedRead + 1, todayHits.get())
+    assertEquals(3, refetchedAfterRollback.homeTeam.score)
+    assertEquals(30_000L, refetchedAfterRollback.fetchedAtMs)
+  }
+
+  @Test
+  fun `re-reading rawScoreboardCache does not advance fetchedAtMs`() = runTest {
+    val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    var hits = 0
+    var fakeNow = 10_000L
+    val client = okhttp3.OkHttpClient.Builder()
+      .addInterceptor { chain ->
+        hits++
+        okhttp3.Response.Builder()
+          .request(chain.request())
+          .protocol(okhttp3.Protocol.HTTP_1_1)
+          .code(200)
+          .message("OK")
+          .body(scoreboardJson(homeScore = "1", awayScore = "0").toResponseBody(jsonMediaType))
+          .receivedResponseAtMillis(10_000L)
+          .networkResponse(
+            okhttp3.Response.Builder()
+              .request(chain.request())
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .receivedResponseAtMillis(10_000L)
+              .build(),
+          )
+          .build()
+      }
+      .build()
+
+    val repo = FootballRepository(
+      api = FakeEspnSoccerApi(),
+      scores365Api = null,
+      rawApi = buildRealRetrofitRawApi(client),
+      clock = { fakeNow },
+    )
+    val day = MatchDay(2026, 12, 21)
+    val first = repo.getLiveMatches(forceRefresh = true, referenceToday = day).getOrThrow().single()
+    assertEquals(10_000L, first.fetchedAtMs)
+    val hitsAfterFirst = hits
+
+    // Advance clock by 8s (< 15s rawScoreboardCache TTL): getMatchesForDate re-parses the exact cached response.
+    fakeNow = 18_000L
+    val second = repo.getMatchesForDate(day, forceRefresh = false).getOrThrow().single()
+    assertEquals(hitsAfterFirst, hits)
+    assertEquals(10_000L, second.fetchedAtMs)
+  }
+
+  @Test
+  fun `missing metadata and Date-only cache header never invent freshness`() = runTest {
+    val dateOnlyCacheResp = retrofitRawResponse(
+      body = buildScoreboardEvent(homeScore = "1", awayScore = "0", leagueSlug = "eng.1", leagueName = "Premier League", leagueId = "23"),
+      networkCode = null,
+      networkTs = null,
+      cacheTs = null,
+      cacheDateHeader = "Wed, 21 Dec 2033 23:00:00 GMT",
+    )
+    val dateOnlyMeta = NetworkModule.extractResponseMeta(dateOnlyCacheResp.raw())
+    assertEquals(FetchSource.HTTP_CACHE, dateOnlyMeta.source)
+    assertEquals(0L, dateOnlyMeta.fetchedAtMs)
+
+    val bareRepo = FootballRepository(
+      api = object : EspnSoccerApi {
+        override suspend fun getScoreboard(league: String, dates: String) =
+          buildScoreboardEvent(homeScore = "1", awayScore = "0", leagueSlug = "eng.1", leagueName = "Premier League", leagueId = "23")
+        override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+        override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+        override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+        override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+      },
+      scores365Api = null,
+      clock = { 60_000L },
+    )
+    val bareMatch = bareRepo.getMatchesForDate(MatchDay(2026, 12, 21), forceRefresh = true).getOrThrow().single()
+    assertEquals(0L, bareMatch.fetchedAtMs)
+    assertEquals(0L, bareMatch.clockFetchedAtMs)
+  }
+
+  @Test
+  fun `getMatchDetail does not leak cached clockFetchedAtMs when summary has unknown fetchedAtMs`() = runTest {
+    val summaryBody = EspnMatchSummaryResponse(
+      header = EspnSummaryHeaderDto(
+        id = "ev_ts_1",
+        league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+        competitions = listOf(
+          EspnCompetitionDto(
+            id = "ev_ts_1",
+            date = "2026-12-21T17:00Z",
+            status = EspnStatusDto(
+              clock = 2400.0,
+              displayClock = "40'",
+              type = EspnStatusTypeDto(state = "in", name = "STATUS_FIRST_HALF"),
+            ),
+            competitors = listOf(
+              EspnCompetitorDto(homeAway = "home", score = "1", team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+              EspnCompetitorDto(homeAway = "away", score = "0", team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+            ),
+          ),
+        ),
+      ),
+    )
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) =
+        retrofitRawResponse(
+          body = buildScoreboardEvent(
+            homeScore = "1",
+            awayScore = "0",
+            displayClock = "40'",
+            clock = 2400.0,
+            leagueSlug = "eng.1",
+            leagueName = "Premier League",
+            leagueId = "23",
+          ),
+          networkCode = 200,
+          networkTs = 10_000L,
+        )
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofitRawResponse(
+          body = summaryBody,
+          url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/summary?event=$eventId",
+          networkCode = null,
+          networkTs = null,
+          cacheTs = null,
+          cacheDateHeader = "Wed, 21 Dec 2033 23:00:00 GMT",
+        )
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+    val repo = FootballRepository(
+      api = FakeEspnSoccerApi(),
+      scores365Api = null,
+      rawApi = rawApi,
+      clock = { 50_000L },
+    )
+
+    val dayMatch = repo.getMatchesForDate(MatchDay(2026, 12, 21), forceRefresh = true).getOrThrow().single()
+    assertEquals(10_000L, dayMatch.fetchedAtMs)
+    assertEquals(10_000L, dayMatch.clockFetchedAtMs)
+
+    val detail = repo.getMatchDetail("eng.1", "ev_ts_1", forceRefresh = true).getOrThrow()
+    assertEquals(0L, detail.match.fetchedAtMs)
+    assertEquals(0L, detail.match.clockFetchedAtMs)
+  }
+
+  @Test
+  fun `fresh network response preserves league metadata and ticking LIVE clock with real Response raw`() = runTest {
+    var step = 0
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) =
+        if (step == 0) {
+          retrofitRawResponse(
+            body = buildScoreboardEvent(
+              homeScore = "1",
+              awayScore = "0",
+              displayClock = "40'",
+              clock = 2400.0,
+              leagueSlug = "eng.1",
+              leagueName = "Premier League",
+              leagueId = "23",
+            ),
+            networkCode = 200,
+            networkTs = 10_000L,
+          )
+        } else {
+          retrofitRawResponse(
+            body = buildScoreboardEvent(
+              homeScore = "2",
+              awayScore = "1",
+              displayClock = "45'",
+              clock = 2700.0,
+            ),
+            networkCode = 200,
+            networkTs = 50_000L,
+          )
+        }
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+    val repo = FootballRepository(
+      api = FakeEspnSoccerApi(),
+      scores365Api = null,
+      rawApi = rawApi,
+      clock = { if (step == 0) 10_000L else 50_000L },
+    )
+
+    val day = MatchDay(2026, 12, 21)
+    val first = repo.getMatchesForDate(day, forceRefresh = true).getOrThrow().single()
+    assertEquals("40:30", formatLiveClockWithSeconds(first, nowMs = 40_000L))
+
+    step = 1
+    val updated = repo.refreshLiveMatches(day).getOrThrow().single()
+    assertEquals(2, updated.homeTeam.score)
+    assertEquals(1, updated.awayTeam.score)
+    assertEquals(50_000L, updated.fetchedAtMs)
+    assertEquals(50_000L, updated.clockFetchedAtMs)
+    assertEquals("eng.1", updated.leagueSlug)
+    assertEquals("45:15", formatLiveClockWithSeconds(updated, nowMs = 65_000L))
+  }
+
+  @Test
+  fun `concurrent non-forced calls coalesce detail, standings, league season, team season, and month scoreboard`() = runTest {
+    val summaryCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val standingsCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val leagueSeasonCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val teamScheduleCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val monthBoardCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+    val summaryResponse = EspnMatchSummaryResponse(
+      header = EspnSummaryHeaderDto(
+        id = "ev_coal_1",
+        league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+        competitions = listOf(
+          EspnCompetitionDto(
+            id = "ev_coal_1",
+            date = "2026-12-21T17:00Z",
+            status = EspnStatusDto(type = EspnStatusTypeDto(state = "pre", name = "STATUS_SCHEDULED")),
+            competitors = listOf(
+              EspnCompetitorDto(homeAway = "home", team = EspnTeamDto(id = "359", displayName = "Arsenal")),
+              EspnCompetitorDto(homeAway = "away", team = EspnTeamDto(id = "363", displayName = "Chelsea")),
+            ),
+          ),
+        ),
+      ),
+    )
+    val standingsResponse = EspnStandingsResponse(
+      children = listOf(
+        EspnStandingsChildDto(
+          name = "Premier League",
+          standings = EspnStandingsTableDto(
+            entries = listOf(
+              EspnStandingsEntryDto(
+                team = EspnTeamDto(id = "359", displayName = "Arsenal"),
+                stats = listOf(EspnStandingsStatDto(name = "rank", value = 1.0)),
+              ),
+            ),
+          ),
+        ),
+      ),
+    )
+    val teamScheduleResponse = EspnTeamScheduleResponse(
+      events = listOf(
+        EspnTeamScheduleEventDto(
+          id = "ev_team_1",
+          date = "2026-12-21T17:00Z",
+          competitions = listOf(
+            EspnTeamScheduleCompetitionDto(
+              id = "ev_team_1",
+              status = EspnStatusDto(type = EspnStatusTypeDto(state = "pre", name = "STATUS_SCHEDULED")),
+              competitors = listOf(
+                EspnTeamScheduleCompetitorDto(homeAway = "home", team = EspnTeamDto(id = "359", displayName = "Arsenal")),
+                EspnTeamScheduleCompetitorDto(homeAway = "away", team = EspnTeamDto(id = "363", displayName = "Chelsea")),
+              ),
+            ),
+          ),
+        ),
+      ),
+    )
+    val boardResponse = buildScoreboardEvent(
+      eventId = "ev_month_1",
+      homeScore = "0",
+      awayScore = "0",
+      state = "pre",
+      statusName = "STATUS_SCHEDULED",
+      displayClock = "",
+      clock = 0.0,
+      leagueSlug = "eng.1",
+      leagueName = "Premier League",
+      leagueId = "23",
+    )
+
+    val api = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String): EspnScoreboardResponse {
+        monthBoardCalls.incrementAndGet()
+        gate.await()
+        return boardResponse
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?): EspnScoreboardResponse {
+        leagueSeasonCalls.incrementAndGet()
+        gate.await()
+        return boardResponse
+      }
+
+      override suspend fun getMatchSummary(league: String, eventId: String): EspnMatchSummaryResponse {
+        summaryCalls.incrementAndGet()
+        gate.await()
+        return summaryResponse
+      }
+
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?): EspnTeamScheduleResponse {
+        teamScheduleCalls.incrementAndGet()
+        gate.await()
+        return teamScheduleResponse
+      }
+
+      override suspend fun getLeagueStandings(league: String): EspnStandingsResponse {
+        standingsCalls.incrementAndGet()
+        gate.await()
+        return standingsResponse
+      }
+    }
+
+    val repo = FootballRepository(api = api, scores365Api = null, clock = { 10_000L })
+    val results = kotlinx.coroutines.coroutineScope {
+      val d1 = async { repo.getMatchDetail("eng.1", "ev_coal_1", forceRefresh = false) }
+      val d2 = async { repo.getMatchDetail("eng.1", "ev_coal_1", forceRefresh = false) }
+      val s1 = async { repo.getLeagueStandings("eng.1", forceRefresh = false) }
+      val s2 = async { repo.getLeagueStandings("eng.1", forceRefresh = false) }
+      val l1 = async { repo.getLeagueSeasonMatches("eng.1", forceRefresh = false) }
+      val l2 = async { repo.getLeagueSeasonMatches("eng.1", forceRefresh = false) }
+      val t1 = async { repo.getTeamSeasonMatches(teamId = "359", hintLeagueSlug = "eng.1", teamName = "Arsenal", forceRefresh = false) }
+      val t2 = async { repo.getTeamSeasonMatches(teamId = "359", hintLeagueSlug = "eng.1", teamName = "Arsenal", forceRefresh = false) }
+      val m1 = async { repo.getMatchesForDate(MatchDay(2026, 12, 22), forceRefresh = false) }
+      val m2 = async { repo.getMatchesForDate(MatchDay(2026, 12, 22), forceRefresh = false) }
+      kotlinx.coroutines.yield()
+      gate.complete(Unit)
+      listOf(d1.await(), d2.await(), s1.await(), s2.await(), l1.await(), l2.await(), t1.await(), t2.await(), m1.await(), m2.await())
+    }
+
+    assertTrue(results.all { it.isSuccess })
+    assertEquals("Concurrent getMatchDetail must coalesce to 1 summary call", 1, summaryCalls.get())
+    assertEquals("Concurrent getLeagueStandings must coalesce to 1 standings call", 1, standingsCalls.get())
+    val singleLeagueCalls = leagueSeasonCalls.get()
+    leagueSeasonCalls.set(0)
+    repo.clearSessionCache()
+    repo.getLeagueSeasonMatches("eng.1", forceRefresh = true).getOrThrow()
+    val singleCallerLeagueCalls = leagueSeasonCalls.get()
+    assertEquals("Concurrent getLeagueSeasonMatches must issue same calls as 1 caller", singleCallerLeagueCalls, singleLeagueCalls)
+    assertTrue("Concurrent getTeamSeasonMatches should execute 1 pair of schedule calls (<=2), got ${teamScheduleCalls.get()}", teamScheduleCalls.get() in 1..2)
+    assertEquals("Concurrent getMatchesForDate must coalesce to 1 scoreboard call", 1, monthBoardCalls.get())
+  }
+
+  @Test
+  fun `refreshTodayAndLive issues single all-today and all-yesterday requests, updates live score, and preserves ResponseMeta fetchedAtMs`() = runTest {
+    val today = MatchDay(2026, 12, 21)
+    val yesterday = today.plusDays(-1)
+    val todayParam = today.toApiDateParam()
+    val yesterdayParam = yesterday.toApiDateParam()
+    var step = 0
+    val todayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val yesterdayCalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        return when (dates) {
+          todayParam -> {
+            todayCalls.incrementAndGet()
+            val (homeScore, awayScore, ts) = if (step == 0) Triple("1", "0", 10_000L) else Triple("2", "1", 50_000L)
+            retrofitRawResponse(
+              body = buildScoreboardEvent(
+                eventId = "ev_today_live",
+                homeScore = homeScore,
+                awayScore = awayScore,
+                displayClock = if (step == 0) "35'" else "62'",
+                clock = if (step == 0) 2100.0 else 3720.0,
+                leagueSlug = "eng.1",
+                leagueName = "Premier League",
+                leagueId = "23",
+              ),
+              networkCode = 200,
+              networkTs = ts,
+            )
+          }
+          yesterdayParam -> {
+            yesterdayCalls.incrementAndGet()
+            retrofitRawResponse(
+              body = buildScoreboardEvent(
+                eventId = "ev_yest_live",
+                homeScore = "0",
+                awayScore = "0",
+                displayClock = "88'",
+                clock = 5280.0,
+                leagueSlug = "esp.1",
+                leagueName = "LaLiga",
+                leagueId = "15",
+              ),
+              networkCode = 200,
+              networkTs = if (step == 0) 11_000L else 51_000L,
+            )
+          }
+          else -> retrofit2.Response.success(EspnScoreboardResponse())
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    var nowMs = 90_000L
+    val repo = FootballRepository(
+      api = FakeEspnSoccerApi(),
+      scores365Api = null,
+      rawApi = rawApi,
+      clock = { nowMs },
+    )
+
+    val first = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+    assertEquals(1, todayCalls.get())
+    assertEquals(1, yesterdayCalls.get())
+    assertEquals(1, first.todayMatches.size)
+    assertEquals(2, first.liveMatches.size)
+    assertEquals(1, first.todayMatches.single().homeTeam.score)
+    assertEquals("ResponseMeta fetchedAtMs must not be overwritten by repo clock", 10_000L, first.todayMatches.single().fetchedAtMs)
+
+    step = 1
+    nowMs = 135_000L
+    val second = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+    assertEquals(2, todayCalls.get())
+    assertEquals(2, yesterdayCalls.get())
+    val updatedToday = second.todayMatches.single()
+    assertEquals(2, updatedToday.homeTeam.score)
+    assertEquals(1, updatedToday.awayTeam.score)
+    assertEquals(50_000L, updatedToday.fetchedAtMs)
+
+    // Both today cache and live snapshot are synchronized and fresh
+    val cachedToday = repo.getCachedMatchesForDate(today).orEmpty()
+    val cachedLive = repo.getCachedLiveMatches().orEmpty()
+    assertEquals(2, cachedToday.single().homeTeam.score)
+    assertEquals(2, cachedLive.first { it.id == "ev_today_live" }.homeTeam.score)
+  }
+
+  @Test
+  fun `isMatchDetailFresh invalidates cached detail when matchByIdCache holds newer LIVE state`() = runTest {
+    var step = 0
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) =
+        retrofitRawResponse(
+          body = buildScoreboardEvent(
+            eventId = "ev_detail_sync",
+            homeScore = if (step == 0) "1" else "2",
+            awayScore = "1",
+            state = "in",
+            statusName = "STATUS_SECOND_HALF",
+            displayClock = if (step == 0) "55'" else "78'",
+            clock = if (step == 0) 3300.0 else 4680.0,
+            leagueSlug = "eng.1",
+            leagueName = "Premier League",
+            leagueId = "23",
+          ),
+          networkCode = 200,
+          networkTs = if (step == 0) 10_000L else 25_000L,
+        )
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofitRawResponse(
+          body = EspnMatchSummaryResponse(
+            header = EspnSummaryHeaderDto(
+              id = "ev_detail_sync",
+              league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+              competitions = listOf(
+                EspnCompetitionDto(
+                  id = "ev_detail_sync",
+                  date = "2026-12-21T17:00Z",
+                  status = EspnStatusDto(
+                    clock = 3300.0,
+                    displayClock = "55'",
+                    type = EspnStatusTypeDto(state = "in", name = "STATUS_SECOND_HALF"),
+                  ),
+                  competitors = listOf(
+                    EspnCompetitorDto(homeAway = "home", score = "1", team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+                    EspnCompetitorDto(homeAway = "away", score = "1", team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/summary?event=$eventId",
+          networkCode = 200,
+          networkTs = 10_000L,
+        )
+
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    var nowMs = 15_000L
+    val repo = FootballRepository(
+      api = FakeEspnSoccerApi(),
+      scores365Api = null,
+      rawApi = rawApi,
+      clock = { nowMs },
+    )
+
+    repo.getMatchDetail("eng.1", "ev_detail_sync", forceRefresh = true).getOrThrow()
+    assertTrue("Newly fetched detail must be fresh within 25s", repo.isMatchDetailFresh("ev_detail_sync", ttlMs = 25_000L))
+
+    // Scoreboard advances score to 2-1 while detail cache still holds 1-1
+    step = 1
+    nowMs = 26_000L
+    repo.refreshLiveMatches(MatchDay(2026, 12, 21)).getOrThrow()
+
+    assertFalse(
+      "Detail cache holding stale 1-1 must be invalidated once matchByIdCache has newer 2-1 LIVE state",
+      repo.isMatchDetailFresh("ev_detail_sync", ttlMs = 25_000L),
+    )
+  }
+
+  @Test
+  fun `refreshTodayAndLive does not regress newer LIVE score when older request finishes later`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    val olderStarted = CompletableDeferred<Unit>()
+    val releaseOlder = CompletableDeferred<Unit>()
+    val callSeq = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        if (dates != todayParam) {
+          return retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 50_000L)
+        }
+        val n = callSeq.incrementAndGet()
+        return if (n == 1) {
+          olderStarted.complete(Unit)
+          releaseOlder.await()
+          retrofitRawResponse(
+            body = buildScoreboardEvent(
+              eventId = "ev_race_score",
+              homeScore = "1",
+              awayScore = "0",
+              state = "in",
+              statusName = "STATUS_FIRST_HALF",
+              displayClock = "35'",
+              clock = 2100.0,
+              leagueSlug = "all",
+              leagueName = "All",
+              leagueId = "0",
+            ),
+            networkCode = 200,
+            networkTs = 10_000L,
+          )
+        } else {
+          retrofitRawResponse(
+            body = buildScoreboardEvent(
+              eventId = "ev_race_score",
+              homeScore = "2",
+              awayScore = "1",
+              state = "in",
+              statusName = "STATUS_SECOND_HALF",
+              displayClock = "72'",
+              clock = 4320.0,
+              leagueSlug = "eng.1",
+              leagueName = "Premier League",
+              leagueId = "23",
+            ),
+            networkCode = 200,
+            networkTs = 50_000L,
+          )
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    var nowMs = 60_000L
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+
+    coroutineScope {
+      val olderJob = async { repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true) }
+      olderStarted.await()
+
+      // Newer request completes BEFORE older request finishes
+      nowMs = 61_000L
+      val newerRes = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+      assertEquals(2, newerRes.todayMatches.single().homeTeam.score)
+      assertEquals("eng.1", newerRes.todayMatches.single().leagueSlug)
+
+      // Now older request finishes late
+      nowMs = 62_000L
+      releaseOlder.complete(Unit)
+      val olderRes = olderJob.await().getOrThrow()
+
+      assertEquals(2, olderRes.todayMatches.single().homeTeam.score)
+      assertEquals(1, olderRes.todayMatches.single().awayTeam.score)
+      assertEquals(50_000L, olderRes.todayMatches.single().fetchedAtMs)
+      assertEquals("eng.1", olderRes.todayMatches.single().leagueSlug)
+      assertEquals(2, repo.getCachedMatchesForDate(today)?.single()?.homeTeam?.score)
+      assertEquals(2, repo.getCachedLiveMatches()?.single()?.homeTeam?.score)
+      assertEquals(2, repo.getCachedMatch("ev_race_score")?.homeTeam?.score)
+    }
+  }
+
+  @Test
+  fun `stale UPCOMING response after newer LIVE does not revert match or delete it from live snapshot`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    var mode = "live"
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        if (dates != todayParam) {
+          return retrofitRawResponse(
+            body = EspnScoreboardResponse(),
+            networkCode = 200,
+            networkTs = if (mode == "live") 50_000L else 10_000L,
+          )
+        }
+        return if (mode == "live") {
+          retrofitRawResponse(
+            body = buildScoreboardEvent(
+              eventId = "ev_no_revert",
+              homeScore = "1",
+              awayScore = "0",
+              state = "in",
+              statusName = "STATUS_FIRST_HALF",
+              displayClock = "22'",
+              clock = 1320.0,
+              leagueSlug = "eng.1",
+              leagueName = "Premier League",
+              leagueId = "23",
+            ),
+            networkCode = 200,
+            networkTs = 50_000L,
+          )
+        } else {
+          retrofitRawResponse(
+            body = buildScoreboardEvent(
+              eventId = "ev_no_revert",
+              homeScore = "0",
+              awayScore = "0",
+              state = "pre",
+              statusName = "STATUS_SCHEDULED",
+              displayClock = "",
+              clock = 0.0,
+              leagueSlug = "all",
+              leagueName = "All",
+              leagueId = "0",
+            ),
+            networkCode = 200,
+            networkTs = 10_000L,
+          )
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    var nowMs = 60_000L
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+
+    // Newer LIVE arrives first
+    val first = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+    assertEquals(MatchStatus.LIVE, first.liveMatches.single().status)
+    assertEquals(1, first.liveMatches.single().homeTeam.score)
+
+    // Stale UPCOMING arrives via refreshTodayAndLive AND refreshLiveMatches
+    mode = "stale_pre"
+    nowMs = 90_000L
+    val afterTodayLive = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+    assertEquals(MatchStatus.LIVE, afterTodayLive.todayMatches.single().status)
+    assertEquals(MatchStatus.LIVE, afterTodayLive.liveMatches.single().status)
+    assertEquals(1, afterTodayLive.liveMatches.single().homeTeam.score)
+    assertEquals("eng.1", afterTodayLive.liveMatches.single().leagueSlug)
+
+    val afterRefreshLive = repo.refreshLiveMatches(today).getOrThrow()
+    assertEquals(MatchStatus.LIVE, afterRefreshLive.single().status)
+    assertEquals(MatchStatus.LIVE, repo.getCachedLiveMatches()?.single()?.status)
+    assertEquals(1, repo.getCachedLiveMatches()?.single()?.homeTeam?.score)
+  }
+
+  @Test
+  fun `stale empty response and failed yesterday feed do not drop existing LIVE carryover match`() = runTest {
+    val today = MatchDay.today()
+    val yesterday = today.plusDays(-1)
+    val yesterdayParam = yesterday.toApiDateParam()
+    var scenario = "initial"
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        return when (scenario) {
+          "initial" -> {
+            if (dates == yesterdayParam) {
+              retrofitRawResponse(
+                body = buildScoreboardEvent(
+                  eventId = "ev_carry_live",
+                  homeScore = "3",
+                  awayScore = "2",
+                  state = "in",
+                  statusName = "STATUS_SECOND_HALF",
+                  displayClock = "88'",
+                  clock = 5280.0,
+                  leagueSlug = "esp.1",
+                  leagueName = "LaLiga",
+                  leagueId = "15",
+                ),
+                networkCode = 200,
+                networkTs = 50_000L,
+              )
+            } else {
+              retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 50_000L)
+            }
+          }
+          "stale_empty" -> retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 10_000L)
+          else -> {
+            if (dates == yesterdayParam) {
+              throw java.io.IOException("yesterday down")
+            } else {
+              retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 80_000L)
+            }
+          }
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    var nowMs = 60_000L
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+
+    val initial = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+    assertEquals(1, initial.liveMatches.size)
+    assertEquals("ev_carry_live", initial.liveMatches.single().id)
+
+    // Older empty response must NOT delete the LIVE match from live snapshot
+    scenario = "stale_empty"
+    nowMs = 70_000L
+    val afterStaleEmpty = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+    assertEquals(1, afterStaleEmpty.liveMatches.size)
+    assertEquals("ev_carry_live", afterStaleEmpty.liveMatches.single().id)
+
+    // Yesterday failing while today succeeds must NOT drop carryover LIVE match
+    scenario = "yesterday_fail"
+    nowMs = 90_000L
+    val afterYesterdayFail = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+    assertEquals(1, afterYesterdayFail.liveMatches.size)
+    assertEquals("ev_carry_live", afterYesterdayFail.liveMatches.single().id)
+    assertEquals(3, afterYesterdayFail.liveMatches.single().homeTeam.score)
+  }
+
+  @Test
+  fun `concurrent dateCache and cachedLiveSnapshot updates preserve newer matches from both requests`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    val d1Entered = CompletableDeferred<Unit>()
+    val d2Entered = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val seq = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        if (dates != todayParam) {
+          return retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 50_000L)
+        }
+        if (league == "eng.1") {
+          return retrofitRawResponse(
+            body = EspnScoreboardResponse(
+              events = listOf(
+                buildScoreboardEvent("ev_a", "1", "0", "in", "STATUS_FIRST_HALF", "20'", 1200.0, "eng.1", "Premier League", "23").events!!.single().copy(
+                  league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+                ),
+              ),
+            ),
+            networkCode = 200,
+            networkTs = 65_000L,
+          )
+        }
+        if (league == "esp.1") {
+          return retrofitRawResponse(
+            body = EspnScoreboardResponse(
+              events = listOf(
+                buildScoreboardEvent("ev_b", "1", "1", "in", "STATUS_SECOND_HALF", "70'", 4200.0, "esp.1", "LaLiga", "15").events!!.single().copy(
+                  league = EspnLeagueDto(id = "15", name = "LaLiga", slug = "esp.1"),
+                ),
+              ),
+            ),
+            networkCode = 200,
+            networkTs = 65_000L,
+          )
+        }
+        if (league != "all") {
+          return retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 50_000L)
+        }
+        val n = seq.incrementAndGet()
+        if (n == 1) d1Entered.complete(Unit) else d2Entered.complete(Unit)
+        release.await()
+        return if (n == 1) {
+          retrofitRawResponse(
+            body = EspnScoreboardResponse(
+              events = listOf(
+                buildScoreboardEvent("ev_a", "2", "0", "in", "STATUS_SECOND_HALF", "60'", 3600.0, "eng.1", "Premier League", "23").events!!.single().copy(
+                  league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+                ),
+                buildScoreboardEvent("ev_b", "0", "0", "in", "STATUS_FIRST_HALF", "10'", 600.0, "esp.1", "LaLiga", "15").events!!.single().copy(
+                  league = EspnLeagueDto(id = "15", name = "LaLiga", slug = "esp.1"),
+                ),
+              ),
+            ),
+            networkCode = 200,
+            networkTs = 60_000L,
+          )
+        } else {
+          retrofitRawResponse(
+            body = EspnScoreboardResponse(
+              events = listOf(
+                buildScoreboardEvent("ev_a", "1", "0", "in", "STATUS_FIRST_HALF", "20'", 1200.0, "all", "All", "0").events!!.single().copy(
+                  league = EspnLeagueDto(id = "0", name = "All", slug = "all"),
+                ),
+                buildScoreboardEvent("ev_b", "1", "1", "in", "STATUS_SECOND_HALF", "70'", 4200.0, "esp.1", "LaLiga", "15").events!!.single().copy(
+                  league = EspnLeagueDto(id = "15", name = "LaLiga", slug = "esp.1"),
+                ),
+              ),
+            ),
+            networkCode = 200,
+            networkTs = 65_000L,
+          )
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { 70_000L })
+
+    val res = coroutineScope {
+      val d1 = async { repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true) }
+      val d2 = async { repo.refreshLiveMatches(today) }
+      d1Entered.await()
+      d2Entered.await()
+      release.complete(Unit)
+      d1.await().getOrThrow() to d2.await().getOrThrow()
+    }
+
+    assertTrue(res.first.todayMatches.size == 2)
+    val cachedToday = repo.getCachedMatchesForDate(today).orEmpty().associateBy { it.id }
+    val cachedLive = repo.getCachedLiveMatches().orEmpty().associateBy { it.id }
+    assertEquals(1, cachedToday["ev_b"]?.homeTeam?.score)
+    assertEquals(1, cachedToday["ev_b"]?.awayTeam?.score)
+    assertEquals(1, cachedLive["ev_b"]?.homeTeam?.score)
+    assertEquals("ev_a must keep specific league eng.1", "eng.1", cachedToday["ev_a"]?.leagueSlug)
+  }
+
+  @Test
+  fun `getMatchDetail does not overwrite newer matchByIdCache with stale or unknown timestamp and isMatchDetailFresh rejects zero timestamp`() = runTest {
+    val today = MatchDay.today()
+    var summaryTs = 10_000L
+    var summaryScore = "0"
+    var summaryLeague = "all"
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) =
+        retrofitRawResponse(
+          body = buildScoreboardEvent(
+            eventId = "ev_detail_protect",
+            homeScore = "3",
+            awayScore = "1",
+            state = "in",
+            statusName = "STATUS_SECOND_HALF",
+            displayClock = "80'",
+            clock = 4800.0,
+            leagueSlug = "eng.1",
+            leagueName = "Premier League",
+            leagueId = "23",
+          ),
+          networkCode = 200,
+          networkTs = 50_000L,
+        )
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofitRawResponse(
+          body = EspnMatchSummaryResponse(
+            header = EspnSummaryHeaderDto(
+              id = eventId,
+              league = EspnLeagueDto(id = if (summaryLeague == "all") "0" else "23", name = summaryLeague, slug = summaryLeague),
+              competitions = listOf(
+                EspnCompetitionDto(
+                  id = eventId,
+                  date = "2026-12-21T17:00Z",
+                  status = EspnStatusDto(clock = 1200.0, displayClock = "20'", type = EspnStatusTypeDto(state = "in", name = "STATUS_FIRST_HALF")),
+                  competitors = listOf(
+                    EspnCompetitorDto(homeAway = "home", score = summaryScore, team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+                    EspnCompetitorDto(homeAway = "away", score = "0", team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/summary?event=$eventId",
+          networkCode = 200,
+          networkTs = summaryTs,
+        )
+
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    var nowMs = 60_000L
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+
+    // Populate newer 3-1 LIVE scoreboard state at t=50_000
+    repo.refreshLiveMatches(today).getOrThrow()
+    assertEquals(3, repo.getCachedMatch("ev_detail_protect")?.homeTeam?.score)
+
+    // 1. Stale summary (t=10_000, score 0-0, league "all") MUST NOT overwrite newer 3-1 / eng.1
+    val staleDetail = repo.getMatchDetail("eng.1", "ev_detail_protect", forceRefresh = true).getOrThrow()
+    assertEquals(3, staleDetail.match.homeTeam.score)
+    assertEquals("eng.1", staleDetail.match.leagueSlug)
+    assertEquals(3, repo.getCachedMatch("ev_detail_protect")?.homeTeam?.score)
+    assertEquals("eng.1", repo.getCachedMatch("ev_detail_protect")?.leagueSlug)
+
+    // 2. Unknown timestamp (0L) summary MUST NOT overwrite newer timestamped matchByIdCache and MUST NOT invent freshness
+    summaryTs = 0L
+    summaryScore = "0"
+    val unknownDetail = repo.getMatchDetail("eng.1", "ev_detail_protect", forceRefresh = true).getOrThrow()
+    assertEquals(0L, unknownDetail.match.fetchedAtMs)
+    assertEquals(0L, unknownDetail.match.clockFetchedAtMs)
+    assertEquals("eng.1", unknownDetail.match.leagueSlug)
+    assertEquals(3, repo.getCachedMatch("ev_detail_protect")?.homeTeam?.score)
+    assertEquals(50_000L, repo.getCachedMatch("ev_detail_protect")?.fetchedAtMs)
+
+    // Separate event with cached detail fetchedAtMs=0L while matchByIdCache has fetchedAtMs=50_000L
+    val bareApi = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String) = EspnStandingsResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse(
+        header = EspnSummaryHeaderDto(
+          id = eventId,
+          league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+          competitions = listOf(
+            EspnCompetitionDto(
+              id = eventId,
+              date = "2026-12-21T17:00Z",
+              status = EspnStatusDto(clock = 4800.0, displayClock = "80'", type = EspnStatusTypeDto(state = "in", name = "STATUS_SECOND_HALF")),
+              competitors = listOf(
+                EspnCompetitorDto(homeAway = "home", score = "3", team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+                EspnCompetitorDto(homeAway = "away", score = "1", team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+              ),
+            ),
+          ),
+        ),
+      )
+    }
+    val bareRepo = FootballRepository(api = bareApi, scores365Api = null, rawApi = null, clock = { nowMs })
+    bareRepo.getMatchDetail("eng.1", "ev_zero_ts", forceRefresh = true).getOrThrow()
+    assertEquals(0L, bareRepo.getCachedMatchDetail("ev_zero_ts")?.match?.fetchedAtMs)
+
+    // Inject timestamped newer match via a rawApi-backed refresh on same ID? Better: use rawApi returning 0L on summary and 50_000L on scoreboard with same score
+    var returnZeroSummary = true
+    val rawZeroApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) =
+        retrofitRawResponse(
+          body = buildScoreboardEvent("ev_zero_check", "3", "1", "in", "STATUS_SECOND_HALF", "80'", 4800.0, "eng.1", "Premier League", "23"),
+          networkCode = 200,
+          networkTs = 50_000L,
+        )
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofitRawResponse(
+          body = EspnMatchSummaryResponse(
+            header = EspnSummaryHeaderDto(
+              id = eventId,
+              league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+              competitions = listOf(
+                EspnCompetitionDto(
+                  id = eventId,
+                  date = "2026-12-21T17:00Z",
+                  status = EspnStatusDto(clock = 4800.0, displayClock = "80'", type = EspnStatusTypeDto(state = "in", name = "STATUS_SECOND_HALF")),
+                  competitors = listOf(
+                    EspnCompetitorDto(homeAway = "home", score = "3", team = EspnTeamDto(id = "10", displayName = "Arsenal")),
+                    EspnCompetitorDto(homeAway = "away", score = "1", team = EspnTeamDto(id = "20", displayName = "Chelsea")),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/summary?event=$eventId",
+          networkCode = 200,
+          networkTs = if (returnZeroSummary) 0L else 55_000L,
+        )
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+    val zeroRepo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawZeroApi, clock = { nowMs })
+    zeroRepo.getMatchDetail("eng.1", "ev_zero_check", forceRefresh = true).getOrThrow()
+    assertEquals(0L, zeroRepo.getCachedMatchDetail("ev_zero_check")?.match?.fetchedAtMs)
+    zeroRepo.refreshLiveMatches(today).getOrThrow()
+    assertFalse(
+      "Detail with unknown fetchedAtMs=0L must NOT appear fresh against timestamped matchByIdCache entry",
+      zeroRepo.isMatchDetailFresh("ev_zero_check", ttlMs = 30_000L),
+    )
+    returnZeroSummary = false
+    zeroRepo.getMatchDetail("eng.1", "ev_zero_check", forceRefresh = true).getOrThrow()
+    assertTrue(zeroRepo.isMatchDetailFresh("ev_zero_check", ttlMs = 30_000L))
+  }
+
+  @Test
+  fun `runCoalesced cancelling first caller keeps shared request alive for second caller`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    val started = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val cancelledFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    val calls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        if (dates != todayParam) {
+          return retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 20_000L)
+        }
+        calls.incrementAndGet()
+        started.complete(Unit)
+        try {
+          release.await()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+          cancelledFlag.set(true)
+          throw e
+        }
+        return retrofitRawResponse(
+          body = buildScoreboardEvent("ev_coal", "2", "2", "in", "STATUS_SECOND_HALF", "75'", 4500.0, "eng.1", "Premier League", "23"),
+          networkCode = 200,
+          networkTs = 20_000L,
+        )
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { 25_000L })
+
+    coroutineScope {
+      val caller1 = async { repo.refreshTodayAndLive(referenceToday = today, forceRefresh = false) }
+      started.await()
+      val caller2 = async { repo.refreshTodayAndLive(referenceToday = today, forceRefresh = false) }
+      val deadline = System.nanoTime() + 5_000_000_000L
+      while (repo.activeTodayAndLiveWaiterCount(today) < 2) {
+        assertTrue("Timed out waiting for caller2 to join coalesced request", System.nanoTime() < deadline)
+        yield()
+        Thread.yield()
+      }
+
+      // Cancel ONLY caller 1 AFTER caller 2 explicitly joined; caller 2 MUST still succeed!
+      caller1.cancel()
+      release.complete(Unit)
+
+      val caller2Result = caller2.await().getOrThrow()
+      assertEquals(1, calls.get())
+      assertFalse("Shared request must not be cancelled while caller2 waits", cancelledFlag.get())
+      assertEquals("ev_coal", caller2Result.todayMatches.single().id)
+      assertEquals(2, caller2Result.todayMatches.single().homeTeam.score)
+      assertFalse("In-flight map must be cleaned up after completion", repo.hasInFlightTodayAndLive(today))
+    }
+  }
+
+  @Test
+  fun `recommendedDetailTtlMs assigns slow recheck TTLs to POSTPONED ABANDONED and moderate TTL to SUSPENDED`() {
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, clock = { 100_000L })
+    fun detailWithStatus(status: MatchStatus) = MatchDetailData(
+      match = MatchItem(
+        id = "ev_${status.name}",
+        leagueSlug = "eng.1",
+        leagueName = "Premier League",
+        leagueArabicName = "الدوري الإنجليزي",
+        leagueLogoUrl = null,
+        dateIso = "2026-12-21T17:00Z",
+        epochMillis = 100_000L,
+        kickoffTimeFormatted = "17:00",
+        status = status,
+        statusCode = status.name,
+        minuteDisplay = "",
+        venueName = null,
+        venueCity = null,
+        homeTeam = TeamInfo("1", "A", "أ", "A", null, null, false, null),
+        awayTeam = TeamInfo("2", "B", "ب", "B", null, null, false, null),
+      ),
+      stats = emptyList(),
+      events = emptyList(),
+      homeLineup = emptyList(),
+      awayLineup = emptyList(),
+      formationHome = null,
+      formationAway = null,
+      attendance = null,
+      roundLabel = null,
+      refereeName = null,
+      commentatorName = null,
+      broadcasters = emptyList(),
+      homeFormString = null,
+      awayFormString = null,
+      homeRecentGames = emptyList(),
+      awayRecentGames = emptyList(),
+    )
+
+    assertEquals(30 * 60_000L, repo.recommendedDetailTtlMs(detailWithStatus(MatchStatus.FINISHED)))
+    assertEquals(30 * 60_000L, repo.recommendedDetailTtlMs(detailWithStatus(MatchStatus.CANCELED)))
+    assertEquals(4 * 60_000L, repo.recommendedDetailTtlMs(detailWithStatus(MatchStatus.POSTPONED)))
+    assertEquals(5 * 60_000L, repo.recommendedDetailTtlMs(detailWithStatus(MatchStatus.ABANDONED)))
+    assertEquals(50_000L, repo.recommendedDetailTtlMs(detailWithStatus(MatchStatus.SUSPENDED)))
+    assertEquals(25_000L, repo.recommendedDetailTtlMs(detailWithStatus(MatchStatus.LIVE)))
+  }
+
+  @Test
+  fun `getLeagueSeasonMatches does not overwrite newer LIVE match in matchByIdCache with older season snapshot`() = runTest {
+    val today = MatchDay.today()
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) =
+        retrofitRawResponse(
+          body = buildScoreboardEvent(
+            eventId = "ev_season_protect",
+            homeScore = "3",
+            awayScore = "2",
+            state = "in",
+            statusName = "STATUS_SECOND_HALF",
+            displayClock = "84'",
+            clock = 5040.0,
+            leagueSlug = "eng.1",
+            leagueName = "Premier League",
+            leagueId = "23",
+          ),
+          networkCode = 200,
+          networkTs = 80_000L,
+        )
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofitRawResponse(
+          body = buildScoreboardEvent(
+            eventId = "ev_season_protect",
+            homeScore = "0",
+            awayScore = "0",
+            state = "pre",
+            statusName = "STATUS_SCHEDULED",
+            displayClock = "",
+            clock = 0.0,
+            leagueSlug = "eng.1",
+            leagueName = "Premier League",
+            leagueId = "23",
+          ),
+          url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/scoreboard",
+          networkCode = 200,
+          networkTs = 10_000L,
+        )
+
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { 90_000L })
+    repo.refreshLiveMatches(today).getOrThrow()
+    assertEquals(MatchStatus.LIVE, repo.getCachedMatch("ev_season_protect")?.status)
+    assertEquals(3, repo.getCachedMatch("ev_season_protect")?.homeTeam?.score)
+
+    repo.getLeagueSeasonMatches(leagueSlug = "eng.1", forceRefresh = true, onPreliminarySchedule = {}).getOrThrow()
+
+    val afterSeason = repo.getCachedMatch("ev_season_protect")!!
+    assertEquals(MatchStatus.LIVE, afterSeason.status)
+    assertEquals(3, afterSeason.homeTeam.score)
+    assertEquals(2, afterSeason.awayTeam.score)
+    assertEquals(80_000L, afterSeason.fetchedAtMs)
+  }
+
+  @Test
+  fun `concurrent matchByIdCache merges across scoreboard and season preserve newer update`() = runTest {
+    val today = MatchDay.today()
+    val sbEntered = CompletableDeferred<Unit>()
+    val seasonEntered = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        sbEntered.complete(Unit)
+        release.await()
+        return retrofitRawResponse(
+          body = buildScoreboardEvent(
+            eventId = "ev_conc_cache",
+            homeScore = "2",
+            awayScore = "1",
+            state = "in",
+            statusName = "STATUS_SECOND_HALF",
+            displayClock = "70'",
+            clock = 4200.0,
+            leagueSlug = "eng.1",
+            leagueName = "Premier League",
+            leagueId = "23",
+          ),
+          networkCode = 200,
+          networkTs = 70_000L,
+        )
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?): retrofit2.Response<EspnScoreboardResponse> {
+        seasonEntered.complete(Unit)
+        release.await()
+        return retrofitRawResponse(
+          body = buildScoreboardEvent(
+            eventId = "ev_conc_cache",
+            homeScore = "0",
+            awayScore = "0",
+            state = "pre",
+            statusName = "STATUS_SCHEDULED",
+            displayClock = "",
+            clock = 0.0,
+            leagueSlug = "all",
+            leagueName = "All",
+            leagueId = "0",
+          ),
+          url = "https://site.api.espn.com/apis/site/v2/sports/soccer/$league/scoreboard",
+          networkCode = 200,
+          networkTs = 20_000L,
+        )
+      }
+
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { 80_000L })
+    coroutineScope {
+      val j1 = async { repo.getMatchesForDate(today, forceRefresh = true) }
+      val j2 = async { repo.getLeagueSeasonMatches(leagueSlug = "eng.1", forceRefresh = true) }
+      sbEntered.await()
+      seasonEntered.await()
+      release.complete(Unit)
+      j1.await().getOrThrow()
+      j2.await().getOrThrow()
+    }
+
+    val cached = repo.getCachedMatch("ev_conc_cache")!!
+    assertEquals(MatchStatus.LIVE, cached.status)
+    assertEquals(2, cached.homeTeam.score)
+    assertEquals(1, cached.awayTeam.score)
+    assertEquals("eng.1", cached.leagueSlug)
+    assertEquals(70_000L, cached.fetchedAtMs)
+  }
+
+  @Test
+  fun `getMatchesForDate returns final merged list and preserves newer absent LIVE UPCOMING and FINISHED matches`() = runTest {
+    val today = MatchDay.today()
+    var stalePass = false
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        return if (!stalePass) {
+          retrofitRawResponse(
+            body = EspnScoreboardResponse(
+              events = listOf(
+                buildScoreboardEvent("ev_live", "2", "0", "in", "STATUS_SECOND_HALF", "65'", 3900.0, "eng.1", "Premier League", "23").events!!.single().copy(
+                  league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+                ),
+                buildScoreboardEvent("ev_up", "0", "0", "pre", "STATUS_SCHEDULED", "", 0.0, "esp.1", "LaLiga", "15").events!!.single().copy(
+                  league = EspnLeagueDto(id = "15", name = "LaLiga", slug = "esp.1"),
+                ),
+                buildScoreboardEvent("ev_fin", "1", "1", "post", "STATUS_FULL_TIME", "FT", 5400.0, "ita.1", "Serie A", "12").events!!.single().copy(
+                  league = EspnLeagueDto(id = "12", name = "Serie A", slug = "ita.1"),
+                ),
+              ),
+            ),
+            networkCode = 200,
+            networkTs = 60_000L,
+          )
+        } else {
+          // Older response: lowers ev_live score AND omits ev_up and ev_fin
+          retrofitRawResponse(
+            body = EspnScoreboardResponse(
+              events = listOf(
+                buildScoreboardEvent("ev_live", "0", "0", "in", "STATUS_FIRST_HALF", "10'", 600.0, "eng.1", "Premier League", "23").events!!.single().copy(
+                  league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+                ),
+              ),
+            ),
+            networkCode = 200,
+            networkTs = 20_000L,
+          )
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { 70_000L })
+    val initial = repo.getMatchesForDate(today, forceRefresh = true).getOrThrow()
+    assertEquals(3, initial.size)
+
+    stalePass = true
+    val returned = repo.getMatchesForDate(today, forceRefresh = true).getOrThrow()
+    val cached = repo.getCachedMatchesForDate(today).orEmpty()
+
+    assertEquals("Returned list must match cached final merged list", cached, returned)
+    val byId = returned.associateBy { it.id }
+    assertEquals(3, byId.size)
+    assertEquals(2, byId["ev_live"]?.homeTeam?.score)
+    assertEquals(60_000L, byId["ev_live"]?.fetchedAtMs)
+    assertEquals(MatchStatus.UPCOMING, byId["ev_up"]?.status)
+    assertEquals(MatchStatus.FINISHED, byId["ev_fin"]?.status)
+    assertEquals(2, repo.getCachedMatch("ev_live")?.homeTeam?.score)
+  }
+
+  @Test
+  fun `refreshTodayAndLive preserves newer absent UPCOMING and FINISHED matches on stale response`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    var stalePass = false
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        if (dates != todayParam) {
+          return retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = if (!stalePass) 60_000L else 10_000L)
+        }
+        return if (!stalePass) {
+          retrofitRawResponse(
+            body = EspnScoreboardResponse(
+              events = listOf(
+                buildScoreboardEvent("ev_up_keep", "0", "0", "pre", "STATUS_SCHEDULED", "", 0.0, "eng.1", "Premier League", "23").events!!.single().copy(
+                  league = EspnLeagueDto(id = "23", name = "Premier League", slug = "eng.1"),
+                ),
+                buildScoreboardEvent("ev_fin_keep", "2", "1", "post", "STATUS_FULL_TIME", "FT", 5400.0, "esp.1", "LaLiga", "15").events!!.single().copy(
+                  league = EspnLeagueDto(id = "15", name = "LaLiga", slug = "esp.1"),
+                ),
+              ),
+            ),
+            networkCode = 200,
+            networkTs = 60_000L,
+          )
+        } else {
+          retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 10_000L)
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { 70_000L })
+    val initial = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+    assertEquals(2, initial.todayMatches.size)
+
+    stalePass = true
+    val afterStale = repo.refreshTodayAndLive(referenceToday = today, forceRefresh = true).getOrThrow()
+    val byId = afterStale.todayMatches.associateBy { it.id }
+    assertEquals(2, byId.size)
+    assertEquals(MatchStatus.UPCOMING, byId["ev_up_keep"]?.status)
+    assertEquals(MatchStatus.FINISHED, byId["ev_fin_keep"]?.status)
+    assertEquals(2, byId["ev_fin_keep"]?.homeTeam?.score)
+  }
+
+  @Test
+  fun `liveClockSeconds and clockFetchedAtMs stay strictly paired with their source`() = runTest {
+    val today = MatchDay.today()
+    var step = 0
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        return when (step) {
+          0 -> retrofitRawResponse(
+            body = buildScoreboardEvent("ev_clock_pair", "1", "0", "in", "STATUS_FIRST_HALF", "30'", 1800.0, "eng.1", "Premier League", "23"),
+            networkCode = 200,
+            networkTs = 0L, // unknown timestamp with minute 30'
+          )
+          1 -> retrofitRawResponse(
+            body = buildScoreboardEvent("ev_clock_pair", "1", "0", "in", "STATUS_FIRST_HALF", "20'", 1200.0, "eng.1", "Premier League", "23"),
+            networkCode = 200,
+            networkTs = 50_000L, // positive timestamp, OLDER clock 20'
+          )
+          else -> retrofitRawResponse(
+            body = buildScoreboardEvent("ev_clock_pair", "1", "0", "in", "STATUS_FIRST_HALF", "30'", 1800.0, "eng.1", "Premier League", "23"),
+            networkCode = 200,
+            networkTs = 55_000L, // positive timestamp, MATCHING clock 30'
+          )
+        }
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { 60_000L })
+    repo.refreshLiveMatches(today).getOrThrow()
+    assertEquals(1800, repo.getCachedMatch("ev_clock_pair")?.liveClockSeconds)
+    assertEquals(0L, repo.getCachedMatch("ev_clock_pair")?.clockFetchedAtMs)
+
+    // Incoming has newer fetchedAtMs=50_000L but older clock 1200s -> existing 1800s MUST stay paired with 0L
+    // getMatchesForDate preliminary pass calls mergeMatchIntoConcurrentMap directly with incoming
+    step = 1
+    repo.getMatchesForDate(today, forceRefresh = true).getOrThrow()
+    val afterMismatch = repo.getCachedMatch("ev_clock_pair")!!
+    assertEquals(1800, afterMismatch.liveClockSeconds)
+    assertEquals(0L, afterMismatch.clockFetchedAtMs)
+    assertEquals(0L, afterMismatch.fetchedAtMs)
+
+    // Incoming matches 1800s and "30'" -> mergeMatchIntoConcurrentMap cleanly pairs it with 55_000L
+    step = 2
+    repo.getMatchesForDate(today, forceRefresh = true).getOrThrow()
+    val afterMatch = repo.getCachedMatch("ev_clock_pair")!!
+    assertEquals(1800, afterMatch.liveClockSeconds)
+    assertEquals(55_000L, afterMatch.clockFetchedAtMs)
+  }
+
+  @Test
+  fun `runCoalesced cancelling second caller keeps shared request alive for first caller`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    val started = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val cancelledFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    val calls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        if (dates != todayParam) {
+          return retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 20_000L)
+        }
+        calls.incrementAndGet()
+        started.complete(Unit)
+        try {
+          release.await()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+          cancelledFlag.set(true)
+          throw e
+        }
+        return retrofitRawResponse(
+          body = buildScoreboardEvent("ev_coal_2", "1", "1", "in", "STATUS_SECOND_HALF", "60'", 3600.0, "eng.1", "Premier League", "23"),
+          networkCode = 200,
+          networkTs = 20_000L,
+        )
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { 25_000L })
+    coroutineScope {
+      val caller1 = async { repo.refreshTodayAndLive(referenceToday = today, forceRefresh = false) }
+      started.await()
+      val caller2 = async { repo.refreshTodayAndLive(referenceToday = today, forceRefresh = false) }
+      val deadline = System.nanoTime() + 5_000_000_000L
+      while (repo.activeTodayAndLiveWaiterCount(today) < 2) {
+        assertTrue("Timed out waiting for caller2 to join", System.nanoTime() < deadline)
+        yield()
+        Thread.yield()
+      }
+
+      caller2.cancel()
+      release.complete(Unit)
+
+      val caller1Result = caller1.await().getOrThrow()
+      assertEquals(1, calls.get())
+      assertFalse(cancelledFlag.get())
+      assertEquals("ev_coal_2", caller1Result.todayMatches.single().id)
+      assertFalse(repo.hasInFlightTodayAndLive(today))
+    }
+  }
+
+  @Test
+  fun `runCoalesced cancelling all callers cancels shared request and leaks no map entries`() = runTest {
+    val today = MatchDay.today()
+    val todayParam = today.toApiDateParam()
+    val started = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val cancelledSignal = CompletableDeferred<Unit>()
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        if (dates != todayParam) {
+          return retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 20_000L)
+        }
+        started.complete(Unit)
+        try {
+          release.await()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+          cancelledSignal.complete(Unit)
+          throw e
+        }
+        return retrofitRawResponse(body = EspnScoreboardResponse(), networkCode = 200, networkTs = 20_000L)
+      }
+
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { 25_000L })
+    coroutineScope {
+      val caller1 = async { repo.refreshTodayAndLive(referenceToday = today, forceRefresh = false) }
+      started.await()
+      val caller2 = async { repo.refreshTodayAndLive(referenceToday = today, forceRefresh = false) }
+      val deadline = System.nanoTime() + 5_000_000_000L
+      while (repo.activeTodayAndLiveWaiterCount(today) < 2) {
+        assertTrue("Timed out waiting for caller2 to join", System.nanoTime() < deadline)
+        yield()
+        Thread.yield()
+      }
+
+      caller1.cancel()
+      caller2.cancel()
+      cancelledSignal.await()
+      assertFalse("No leaked in-flight entry allowed after all callers cancel", repo.hasInFlightTodayAndLive(today))
+    }
+  }
+
+  @Test
+  fun `inFlightScores365Days keeps shared request alive when first caller cancels and cleans up afterwards`() = runTest {
+    val dayStr = "24/12/2026"
+    val started = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val cancelledFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    val calls = java.util.concurrent.atomic.AtomicInteger(0)
+
+    val fake365Api = object : Scores365Api {
+      override suspend fun getGamesForDate(startDate: String, endDate: String): Scores365AllScoresResponse {
+        calls.incrementAndGet()
+        started.complete(Unit)
+        try {
+          release.await()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+          cancelledFlag.set(true)
+          throw e
+        }
+        return Scores365AllScoresResponse(
+          games = listOf(Scores365GameSummaryDto(id = 999L, startTime = "2026-12-24T20:00:00+03:00")),
+        )
+      }
+
+      override suspend fun getGameDetails(gameId: Long) = Scores365GameDetailResponse()
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = fake365Api, clock = { 25_000L })
+    coroutineScope {
+      val c1 = async(Dispatchers.IO) { repo.fetchScores365GamesForDay(fake365Api, dayStr, 25_000L) }
+      started.await()
+      val c2 = async(Dispatchers.IO) { repo.fetchScores365GamesForDay(fake365Api, dayStr, 25_000L) }
+      val deadline = System.nanoTime() + 5_000_000_000L
+      while (repo.activeScores365WaiterCount(dayStr) < 2) {
+        assertTrue("Timed out waiting for second 365Scores caller to join", System.nanoTime() < deadline)
+        yield()
+        Thread.yield()
+      }
+
+      c1.cancel()
+      release.complete(Unit)
+      val games = c2.await()
+      assertEquals(1, calls.get())
+      assertFalse("Cancelling first 365Scores caller must not cancel second caller", cancelledFlag.get())
+      assertEquals(999L, games.single().id)
+      assertFalse("365Scores in-flight map must be cleaned up", repo.hasInFlightScores365Day(dayStr))
+    }
   }
 }

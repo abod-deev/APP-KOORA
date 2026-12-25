@@ -49,6 +49,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -71,6 +72,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -180,6 +184,28 @@ fun MalaebApp(
       connectivityObserver = connectivityObserver,
     ),
   )
+  val appLifecycleOwner = LocalLifecycleOwner.current
+  var isAppStarted by remember {
+    mutableStateOf(appLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+  }
+  var needsHomeLivePolling by remember { mutableStateOf(true) }
+  DisposableEffect(appLifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      when (event) {
+        Lifecycle.Event.ON_START -> isAppStarted = true
+        Lifecycle.Event.ON_STOP -> isAppStarted = false
+        else -> Unit
+      }
+    }
+    isAppStarted = appLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+    appLifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      appLifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
+  LaunchedEffect(matchesViewModel, isAppStarted, needsHomeLivePolling) {
+    matchesViewModel.setForegroundActive(isAppStarted && needsHomeLivePolling)
+  }
   val screenState by matchesViewModel.screenState.collectAsStateWithLifecycle()
   var showSplash by rememberSaveable { mutableStateOf(true) }
   val latestLoadSettled = rememberUpdatedState(
@@ -237,6 +263,11 @@ fun MalaebApp(
         var showLivePane by remember { mutableStateOf(false) }
         var activeLeagueSelection by remember { mutableStateOf<LeagueMatchesRoute?>(null) }
         var activeTeamSelection by remember { mutableStateOf<TeamMatchesRoute?>(null) }
+        val expandedNeedsHomePolling = activeLeagueSelection == null &&
+          (showLivePane || activeTab == TopDestination.MATCHES)
+        LaunchedEffect(expandedNeedsHomePolling) {
+          needsHomeLivePolling = expandedNeedsHomePolling
+        }
 
         BackHandler(
           enabled = activeTeamSelection != null ||
@@ -366,7 +397,7 @@ fun MalaebApp(
                   onShowAllLeagues = matchesViewModel::showAllLeagues,
                   onOpenLeaguesTab = { activeTab = TopDestination.LEAGUES },
                   onOpenLive = {
-                    matchesViewModel.refreshLiveToday()
+                    matchesViewModel.refreshLiveTodayIfStale()
                     showLivePane = true
                   },
                   onLeagueClick = { slug, name, logo ->
@@ -456,8 +487,27 @@ fun MalaebApp(
                   repository = repository,
                   leagueSlug = activeMatch.leagueSlug,
                   eventId = activeMatch.id,
+                  connectivityObserver = connectivityObserver,
                 ),
               )
+              val paneLifecycleOwner = LocalLifecycleOwner.current
+              DisposableEffect(paneLifecycleOwner, detailViewModel) {
+                val observer = LifecycleEventObserver { _, event ->
+                  when (event) {
+                    Lifecycle.Event.ON_START -> detailViewModel.setActiveForAutoRefresh(true)
+                    Lifecycle.Event.ON_STOP -> detailViewModel.setActiveForAutoRefresh(false)
+                    else -> Unit
+                  }
+                }
+                detailViewModel.setActiveForAutoRefresh(
+                  paneLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
+                )
+                paneLifecycleOwner.lifecycle.addObserver(observer)
+                onDispose {
+                  paneLifecycleOwner.lifecycle.removeObserver(observer)
+                  detailViewModel.setActiveForAutoRefresh(false)
+                }
+              }
               val detailState by detailViewModel.uiState.collectAsStateWithLifecycle()
               val standingsState by detailViewModel.standingsState.collectAsStateWithLifecycle()
               MatchDetailScreen(
@@ -496,6 +546,12 @@ fun MalaebApp(
         val navController = rememberNavController()
         val backStackEntry by navController.currentBackStackEntryAsState()
         val currentDestination = backStackEntry?.destination
+        val compactNeedsHomePolling = currentDestination == null ||
+          currentDestination.hasRoute<MatchesTabRoute>() ||
+          currentDestination.hasRoute<LiveMatchesRoute>()
+        LaunchedEffect(compactNeedsHomePolling) {
+          needsHomeLivePolling = compactNeedsHomePolling
+        }
         val hideBottomBar = currentDestination?.hasRoute<MatchDetailRoute>() == true ||
           currentDestination?.hasRoute<LeagueMatchesRoute>() == true ||
           currentDestination?.hasRoute<TeamMatchesRoute>() == true ||
@@ -552,7 +608,7 @@ fun MalaebApp(
                 onShowAllLeagues = matchesViewModel::showAllLeagues,
                 onOpenLeaguesTab = { navigateTopTab(TopDestination.LEAGUES) },
                 onOpenLive = {
-                  matchesViewModel.refreshLiveToday()
+                  matchesViewModel.refreshLiveTodayIfStale()
                   navController.navigate(LiveMatchesRoute) {
                     launchSingleTop = true
                   }
@@ -699,8 +755,26 @@ fun MalaebApp(
                   repository = repository,
                   leagueSlug = route.leagueSlug,
                   eventId = route.eventId,
+                  connectivityObserver = connectivityObserver,
                 ),
               )
+              DisposableEffect(entry, detailViewModel) {
+                val observer = LifecycleEventObserver { _, event ->
+                  when (event) {
+                    Lifecycle.Event.ON_START -> detailViewModel.setActiveForAutoRefresh(true)
+                    Lifecycle.Event.ON_STOP -> detailViewModel.setActiveForAutoRefresh(false)
+                    else -> Unit
+                  }
+                }
+                detailViewModel.setActiveForAutoRefresh(
+                  entry.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
+                )
+                entry.lifecycle.addObserver(observer)
+                onDispose {
+                  entry.lifecycle.removeObserver(observer)
+                  detailViewModel.setActiveForAutoRefresh(false)
+                }
+              }
               val detailState by detailViewModel.uiState.collectAsStateWithLifecycle()
               val standingsState by detailViewModel.standingsState.collectAsStateWithLifecycle()
               MatchDetailScreen(

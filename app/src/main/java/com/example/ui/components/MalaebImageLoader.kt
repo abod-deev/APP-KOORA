@@ -3,12 +3,15 @@ package com.example.ui.components
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.ImageRequest
 import coil.size.Scale
 import com.example.domain.model.MatchItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -30,6 +33,7 @@ import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 internal object Ipv4PreferredDns : Dns {
@@ -193,8 +197,12 @@ object MalaebImageLoader {
   @Volatile
   private var cachedOkHttp: OkHttpClient? = null
 
+  private const val HOST_WARMUP_COOLDOWN_MS = 15_000L
+
   private val networkMonitorRegistered = AtomicBoolean(false)
   private val hostProbeStarted = AtomicBoolean(false)
+  private val wasValidatedOnline = AtomicBoolean(false)
+  private val lastWarmUpAtMs = AtomicLong(0L)
 
   private val _networkEpoch = MutableStateFlow(0)
   val networkEpoch: StateFlow<Int> = _networkEpoch.asStateFlow()
@@ -212,16 +220,75 @@ object MalaebImageLoader {
     }
   }
 
+  private fun isNetworkValidated(context: Context): Boolean {
+    return runCatching {
+      val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return false
+      val active = cm.activeNetwork ?: return false
+      hasValidatedInternet(cm.getNetworkCapabilities(active))
+    }.getOrDefault(false)
+  }
+
+  private fun hasValidatedInternet(capabilities: NetworkCapabilities?): Boolean {
+    if (capabilities == null) return false
+    val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    val notSuspended = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+    } else {
+      true
+    }
+    val validated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    } else {
+      true
+    }
+    return hasInternet && notSuspended && validated
+  }
+
   private fun ensureNetworkMonitor(appContext: Context) {
     if (!networkMonitorRegistered.compareAndSet(false, true)) return
+    wasValidatedOnline.set(isNetworkValidated(appContext))
     runCatching {
       val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         ?: return
       cm.registerDefaultNetworkCallback(
         object : ConnectivityManager.NetworkCallback() {
+          private fun handleNetworkState(onlineNow: Boolean) {
+            if (onlineNow) {
+              if (wasValidatedOnline.compareAndSet(false, true)) {
+                _networkEpoch.update { it + 1 }
+                warmUpHostsAsync(force = true)
+              }
+            } else {
+              wasValidatedOnline.set(false)
+            }
+          }
+
           override fun onAvailable(network: Network) {
-            _networkEpoch.update { it + 1 }
-            warmUpHostsAsync(force = true)
+            handleNetworkState(isNetworkValidated(appContext))
+          }
+
+          override fun onCapabilitiesChanged(
+            network: Network,
+            networkCapabilities: NetworkCapabilities,
+          ) {
+            val active = runCatching { cm.activeNetwork }.getOrNull()
+            val onlineNow = if (active == null || active == network) {
+              hasValidatedInternet(networkCapabilities)
+            } else {
+              isNetworkValidated(appContext)
+            }
+            handleNetworkState(onlineNow)
+          }
+
+          override fun onLost(network: Network) {
+            val active = runCatching { cm.activeNetwork }.getOrNull()
+            val onlineNow = if (active == null || active == network) {
+              false
+            } else {
+              isNetworkValidated(appContext)
+            }
+            handleNetworkState(onlineNow)
           }
         },
       )
@@ -229,7 +296,15 @@ object MalaebImageLoader {
   }
 
   private fun warmUpHostsAsync(force: Boolean = false) {
-    if (!force && !hostProbeStarted.compareAndSet(false, true)) return
+    val now = System.currentTimeMillis()
+    if (!force) {
+      if (!hostProbeStarted.compareAndSet(false, true)) return
+      lastWarmUpAtMs.set(now)
+    } else {
+      val prev = lastWarmUpAtMs.get()
+      if (now - prev < HOST_WARMUP_COOLDOWN_MS) return
+      if (!lastWarmUpAtMs.compareAndSet(prev, now)) return
+    }
     val client = cachedOkHttp ?: return
     // a.espncdn.com supports fast HTTP/2 multiplexed delivery; probe it first to warm the shared TLS/H2 socket
     val espnHosts = listOf("a.espncdn.com", "a1.espncdn.com")
@@ -246,8 +321,6 @@ object MalaebImageLoader {
               LogoCdnRouter.markHostFailed(url)
             }
           }
-        }.onFailure {
-          LogoCdnRouter.markHostFailed(url)
         }
       }
     }
@@ -290,9 +363,10 @@ object MalaebImageLoader {
               .listener(
                 onSuccess = { _, _ -> LogoCdnRouter.markUrlSucceeded(leagueCacheKey, firstLeagueUrl) },
                 onError = { _, err ->
+                  if (err.throwable is CancellationException) return@listener
                   if ((err.throwable as? coil.network.HttpException)?.response?.code == 404) {
                     LogoCdnRouter.markPathNotFound(firstLeagueUrl)
-                  } else {
+                  } else if (isNetworkValidated(appContext)) {
                     LogoCdnRouter.markHostFailed(firstLeagueUrl)
                   }
                 },
@@ -324,9 +398,10 @@ object MalaebImageLoader {
                 .listener(
                   onSuccess = { _, _ -> LogoCdnRouter.markUrlSucceeded(cacheKey, firstUrl) },
                   onError = { _, err ->
+                    if (err.throwable is CancellationException) return@listener
                     if ((err.throwable as? coil.network.HttpException)?.response?.code == 404) {
                       LogoCdnRouter.markPathNotFound(firstUrl)
-                    } else {
+                    } else if (isNetworkValidated(appContext)) {
                       LogoCdnRouter.markHostFailed(firstUrl)
                     }
                   },
@@ -371,7 +446,9 @@ object MalaebImageLoader {
           }
           response
         } catch (e: Exception) {
-          LogoCdnRouter.markHostFailed(request.url.toString())
+          if (!chain.call().isCanceled() && e !is CancellationException && isNetworkValidated(appContext)) {
+            LogoCdnRouter.markHostFailed(request.url.toString())
+          }
           throw e
         }
       }

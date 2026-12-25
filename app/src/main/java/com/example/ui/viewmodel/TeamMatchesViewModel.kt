@@ -142,13 +142,23 @@ class TeamMatchesViewModel(
             val live = searchFiltered
               .filter { it.status == MatchStatus.LIVE }
               .sortedBy { it.epochMillis }
+            val suspended = searchFiltered
+              .filter { it.status == MatchStatus.SUSPENDED }
+              .sortedBy { it.epochMillis }
             val upcoming = searchFiltered
               .filter { it.status == MatchStatus.UPCOMING || it.status == MatchStatus.POSTPONED }
               .sortedBy { it.epochMillis }
             val finished = searchFiltered
               .filter { it.status == MatchStatus.FINISHED }
               .sortedByDescending { it.epochMillis }
-            live + upcoming + finished
+            val other = searchFiltered
+              .filter {
+                it.status == MatchStatus.ABANDONED ||
+                  it.status == MatchStatus.CANCELED ||
+                  it.status == MatchStatus.UNKNOWN
+              }
+              .sortedByDescending { it.epochMillis }
+            (live + suspended + upcoming + finished + other).distinctBy { it.id }
           }
         }
 

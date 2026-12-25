@@ -35,6 +35,10 @@
     <string name="status_upcoming">قادمة</string>
     <string name="status_halftime">استراحة</string>
     <string name="status_postponed">مؤجلة</string>
+    <string name="status_canceled">ملغاة</string>
+    <string name="status_abandoned">توقفت نهائياً</string>
+    <string name="status_suspended">متوقفة</string>
+    <string name="status_unknown">غير محددة</string>
     <string name="live_now_count">%1$d مباشر</string>
     <string name="live_auto_refresh_note">تحديث تلقائي مستمر كل 45 ثانية</string>
     <string name="go_to_today_schedule">استعراض جدول اليوم</string>

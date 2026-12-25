@@ -40,6 +40,40 @@ object MatchShareFormatter {
       MatchStatus.POSTPONED -> {
         "${match.homeTeam.arabicName} × ${match.awayTeam.arabicName} (مؤجلة)"
       }
+
+      MatchStatus.CANCELED -> {
+        "${match.homeTeam.arabicName} × ${match.awayTeam.arabicName} (ملغاة)"
+      }
+
+      MatchStatus.SUSPENDED -> {
+        val homeScore = match.homeTeam.score
+        val awayScore = match.awayTeam.score
+        if (homeScore != null && awayScore != null) {
+          "${match.homeTeam.arabicName} $homeScore - $awayScore ${match.awayTeam.arabicName} (متوقفة)"
+        } else {
+          "${match.homeTeam.arabicName} × ${match.awayTeam.arabicName} (متوقفة)"
+        }
+      }
+
+      MatchStatus.ABANDONED -> {
+        val homeScore = match.homeTeam.score
+        val awayScore = match.awayTeam.score
+        if (homeScore != null && awayScore != null) {
+          "${match.homeTeam.arabicName} $homeScore - $awayScore ${match.awayTeam.arabicName} (توقفت نهائياً)"
+        } else {
+          "${match.homeTeam.arabicName} × ${match.awayTeam.arabicName} (توقفت نهائياً)"
+        }
+      }
+
+      MatchStatus.UNKNOWN -> {
+        val homeScore = match.homeTeam.score
+        val awayScore = match.awayTeam.score
+        if (homeScore != null && awayScore != null) {
+          "${match.homeTeam.arabicName} $homeScore - $awayScore ${match.awayTeam.arabicName} (غير محددة)"
+        } else {
+          "${match.homeTeam.arabicName} × ${match.awayTeam.arabicName} (غير محددة)"
+        }
+      }
     }
 
     val stadiumLine = listOfNotNull(

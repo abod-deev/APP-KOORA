@@ -8,6 +8,10 @@ enum class MatchStatus {
   UPCOMING,
   FINISHED,
   POSTPONED,
+  CANCELED,
+  ABANDONED,
+  SUSPENDED,
+  UNKNOWN,
 }
 
 enum class MatchFilter {
@@ -159,6 +163,7 @@ data class MatchItem(
   val keyEvents: List<MatchEvent> = emptyList(),
   val liveClockSeconds: Int? = null,
   val clockFetchedAtMs: Long = 0L,
+  val fetchedAtMs: Long = 0L,
 )
 
 data class LeagueGroup(

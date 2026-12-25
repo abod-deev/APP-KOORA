@@ -16,10 +16,24 @@ import okhttp3.Cache
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import java.io.File
 import java.util.concurrent.TimeUnit
+
+enum class FetchSource {
+  NETWORK,
+  HTTP_CACHE,
+  REPO_CACHE,
+  UNKNOWN,
+}
+
+data class ResponseMeta(
+  val fetchedAtMs: Long,
+  val source: FetchSource,
+  val isRevalidated304: Boolean = false,
+)
 
 private class EspnScheduleScoreJsonAdapter {
   @FromJson
@@ -262,6 +276,35 @@ object NetworkModule {
   @Volatile
   private var httpCache: Cache? = null
 
+  internal fun extractResponseMeta(response: Response): ResponseMeta {
+    val networkResp = response.networkResponse
+    val cacheResp = response.cacheResponse
+    return when {
+      networkResp != null && networkResp.code == 304 -> {
+        // HTTP 304 Not Modified: body is reused from cacheResponse. Preserve the cached body's
+        // original device-clock received timestamp (never Date header or revalidation time).
+        val cachedTs = cacheResp?.receivedResponseAtMillis?.takeIf { it > 0L } ?: 0L
+        val source = if (cacheResp != null) FetchSource.HTTP_CACHE else FetchSource.UNKNOWN
+        ResponseMeta(
+          fetchedAtMs = cachedTs,
+          source = source,
+          isRevalidated304 = true,
+        )
+      }
+      networkResp != null -> {
+        val netTs = networkResp.receivedResponseAtMillis.takeIf { it > 0L }
+          ?: response.receivedResponseAtMillis.takeIf { it > 0L }
+          ?: 0L
+        ResponseMeta(fetchedAtMs = netTs, source = FetchSource.NETWORK)
+      }
+      cacheResp != null -> {
+        val cachedTs = cacheResp.receivedResponseAtMillis.takeIf { it > 0L } ?: 0L
+        ResponseMeta(fetchedAtMs = cachedTs, source = FetchSource.HTTP_CACHE)
+      }
+      else -> ResponseMeta(fetchedAtMs = 0L, source = FetchSource.UNKNOWN)
+    }
+  }
+
   fun initialize(context: Context) {
     if (httpCacheDir == null) {
       httpCacheDir = File(context.applicationContext.cacheDir, "malaeb_http_cache")
@@ -270,17 +313,6 @@ object NetworkModule {
 
   fun resetDiskCacheOnStartup(context: Context) {
     val appCache = context.applicationContext.cacheDir
-    val nonce = System.nanoTime()
-    listOf("malaeb_http_cache", "malaeb_data_cache", "malaeb_image_cache").forEach { dirName ->
-      val target = File(appCache, dirName)
-      if (target.exists()) {
-        val staleDir = File(appCache, "${dirName}${STALE_CACHE_MARKER}$nonce")
-        val renamed = runCatching { target.renameTo(staleDir) }.getOrDefault(false)
-        if (!renamed) {
-          runCatching { target.deleteRecursively() }
-        }
-      }
-    }
     initialize(context)
     cleanupScope.launch {
       runCatching {
@@ -298,9 +330,13 @@ object NetworkModule {
   }
 
   fun clearCache() {
-    runCatching { httpCache?.evictAll() }
-    runCatching {
-      httpCacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+    val activeCache = httpCache
+    if (activeCache != null) {
+      runCatching { activeCache.evictAll() }
+    } else {
+      runCatching {
+        httpCacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+      }
     }
   }
 
@@ -339,13 +375,20 @@ object NetworkModule {
       .build()
   }
 
-  val espnSoccerApi: EspnSoccerApi by lazy {
+  private val espnRetrofit: Retrofit by lazy {
     Retrofit.Builder()
       .baseUrl(BASE_URL)
       .client(okHttpClient)
       .addConverterFactory(MoshiConverterFactory.create(espnMoshi))
       .build()
-      .create(EspnSoccerApi::class.java)
+  }
+
+  val espnSoccerApi: EspnSoccerApi by lazy {
+    espnRetrofit.create(EspnSoccerApi::class.java)
+  }
+
+  val espnSoccerRawApi: EspnSoccerRawApi by lazy {
+    espnRetrofit.create(EspnSoccerRawApi::class.java)
   }
 
   val scores365Api: Scores365Api by lazy {

@@ -26,15 +26,24 @@ class AndroidConnectivityObserver(
     return runCatching {
       val cm = connectivityManager ?: return false
       val activeNetwork = cm.activeNetwork ?: return false
-      val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return false
-      val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-      val notSuspended = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
-      } else {
-        true
-      }
-      hasInternet && notSuspended
+      hasUsableInternet(cm.getNetworkCapabilities(activeNetwork))
     }.getOrDefault(false)
+  }
+
+  private fun hasUsableInternet(capabilities: NetworkCapabilities?): Boolean {
+    if (capabilities == null) return false
+    val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    val notSuspended = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+    } else {
+      true
+    }
+    val validated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    } else {
+      true
+    }
+    return hasInternet && notSuspended && validated
   }
 
   override fun observeIsOnline(): Flow<Boolean> = callbackFlow {
@@ -51,7 +60,12 @@ class AndroidConnectivityObserver(
       }
 
       override fun onLost(network: Network) {
-        trySend(isOnline())
+        val active = runCatching { cm.activeNetwork }.getOrNull()
+        if (active == null || active == network) {
+          trySend(false)
+        } else {
+          trySend(isOnline())
+        }
       }
 
       override fun onUnavailable() {
@@ -62,7 +76,12 @@ class AndroidConnectivityObserver(
         network: Network,
         networkCapabilities: NetworkCapabilities,
       ) {
-        trySend(isOnline())
+        val active = runCatching { cm.activeNetwork }.getOrNull()
+        if (active == null || active == network) {
+          trySend(hasUsableInternet(networkCapabilities))
+        } else {
+          trySend(isOnline())
+        }
       }
     }
 

@@ -10,14 +10,18 @@ import com.example.data.remote.EspnLeagueDto
 import com.example.data.remote.EspnLinkDto
 import com.example.data.remote.EspnMatchSummaryResponse
 import com.example.data.remote.EspnRosterDto
+import com.example.data.remote.EspnRosterEntryDto
 import com.example.data.remote.EspnScoreboardResponse
 import com.example.data.remote.EspnSoccerApi
+import com.example.data.remote.EspnSoccerRawApi
 import com.example.data.remote.EspnStandingsEntryDto
 import com.example.data.remote.EspnStandingsResponse
 import com.example.data.remote.EspnStandingsTableDto
+import com.example.data.remote.EspnStatusTypeDto
 import com.example.data.remote.EspnTeamScheduleCompetitionDto
 import com.example.data.remote.EspnTeamScheduleEventDto
 import com.example.data.remote.EspnTeamScheduleResponse
+import com.example.data.remote.FetchSource
 import com.example.data.remote.LeagueCatalog
 import com.example.data.remote.NetworkModule
 import com.example.data.remote.Scores365Api
@@ -73,14 +77,34 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
+
+data class LiveTodaySyncResult(
+  val todayMatches: List<MatchItem>,
+  val liveMatches: List<MatchItem>,
+)
 
 class FootballRepository(
   private val api: EspnSoccerApi = NetworkModule.espnSoccerApi,
   private val scores365Api: Scores365Api? = NetworkModule.scores365Api,
   private val enableLaunchCacheWarming: Boolean = false,
+  private val rawApi: EspnSoccerRawApi? =
+    if (api === NetworkModule.espnSoccerApi) NetworkModule.espnSoccerRawApi else null,
+  private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
   val shouldWarmUpOnLaunch: Boolean
     get() = enableLaunchCacheWarming
+
+  fun currentTimeMillis(): Long = clock()
+
+  private data class FetchedPayload<T>(
+    val data: T,
+    val fetchedAtMs: Long,
+    val source: FetchSource,
+  )
 
   private data class CachedMatchDetail(
     val data: MatchDetailData,
@@ -100,6 +124,8 @@ class FootballRepository(
   private data class CachedRawScoreboard(
     val response: EspnScoreboardResponse,
     val cachedAtMs: Long,
+    val dataFetchedAtMs: Long,
+    val source: FetchSource,
   )
 
   private data class CachedDateMatches(
@@ -122,13 +148,24 @@ class FootballRepository(
     val cachedAtMs: Long,
   )
 
-  @Volatile
-  private var cachedLiveSnapshot: CachedLiveMatches? = null
+  private val cachedLiveSnapshotRef = AtomicReference<CachedLiveMatches?>(null)
 
   private val launchWarmUpStarted = AtomicBoolean(false)
 
+  private class CoalescedCall<V>(
+    val deferred: CompletableDeferred<Result<V>>,
+    val job: kotlinx.coroutines.CompletableJob,
+    val waiters: AtomicInteger = AtomicInteger(0),
+  )
+
   private val rawScoreboardCache = ConcurrentHashMap<String, CachedRawScoreboard>()
-  private val inFlightScoreboards = ConcurrentHashMap<String, CompletableDeferred<Result<EspnScoreboardResponse>>>()
+  private val inFlightScoreboards = ConcurrentHashMap<String, CoalescedCall<FetchedPayload<EspnScoreboardResponse>>>()
+  private val inFlightMatchDetails = ConcurrentHashMap<String, CoalescedCall<MatchDetailData>>()
+  private val inFlightStandings = ConcurrentHashMap<String, CoalescedCall<LeagueStandingsData>>()
+  private val inFlightLeagueSeasons = ConcurrentHashMap<String, CoalescedCall<LeagueSeasonSchedule>>()
+  private val inFlightTeamSeasons = ConcurrentHashMap<String, CoalescedCall<TeamSeasonSchedule>>()
+  private val inFlightScores365Days = ConcurrentHashMap<String, CoalescedCall<List<Scores365GameSummaryDto>>>()
+  private val inFlightTodayAndLive = ConcurrentHashMap<String, CoalescedCall<LiveTodaySyncResult>>()
   private val resolvedEspnLeagueCache = ConcurrentHashMap<String, EspnLeagueDto>()
   private val probedEmptyEspnLeagues: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
 
@@ -142,6 +179,8 @@ class FootballRepository(
   private val scores365EventIdCache = ConcurrentHashMap<String, Long>()
   private val s365CompetitionSynced = AtomicBoolean(false)
   private val s365CompetitionSyncAttempted = AtomicBoolean(false)
+  private val s365SyncInFlight = AtomicBoolean(false)
+  private val lastS365SyncAttemptMs = AtomicLong(0L)
   private val backgroundSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   private val _leagueLogosVersion = MutableStateFlow(0)
@@ -153,10 +192,12 @@ class FootballRepository(
       .thenBy { it.epochMillis }
 
   fun clearSessionCache() {
-    cachedLiveSnapshot = null
+    cachedLiveSnapshotRef.set(null)
     launchWarmUpStarted.set(false)
     s365CompetitionSynced.set(false)
     s365CompetitionSyncAttempted.set(false)
+    s365SyncInFlight.set(false)
+    lastS365SyncAttemptMs.set(0L)
     rawScoreboardCache.clear()
     resolvedEspnLeagueCache.clear()
     probedEmptyEspnLeagues.clear()
@@ -169,6 +210,98 @@ class FootballRepository(
     scores365DayCache.clear()
     scores365EventIdCache.clear()
   }
+
+  private fun <V> tryAcquireCoalesced(call: CoalescedCall<V>): Boolean {
+    while (true) {
+      val current = call.waiters.get()
+      if (current <= 0) return false
+      if (call.waiters.compareAndSet(current, current + 1)) return true
+    }
+  }
+
+  private suspend fun <K : Any, V> runCoalesced(
+    inFlightMap: ConcurrentHashMap<K, CoalescedCall<V>>,
+    key: K,
+    forceRefresh: Boolean,
+    block: suspend () -> Result<V>,
+  ): Result<V> {
+    if (forceRefresh) {
+      return block()
+    }
+    var joined = false
+    val call = inFlightMap.compute(key) { _, existing ->
+      if (
+        existing != null &&
+        !existing.deferred.isCompleted &&
+        !existing.job.isCancelled &&
+        !existing.job.isCompleted &&
+        tryAcquireCoalesced(existing)
+      ) {
+        joined = true
+        existing
+      } else {
+        joined = false
+        CoalescedCall(
+          deferred = CompletableDeferred<Result<V>>(),
+          job = SupervisorJob(),
+          waiters = AtomicInteger(1),
+        )
+      }
+    }!!
+
+    if (joined) {
+      return try {
+        call.deferred.await()
+      } finally {
+        if (call.waiters.decrementAndGet() == 0 && !call.deferred.isCompleted) {
+          inFlightMap.remove(key, call)
+          call.job.cancel()
+        }
+      }
+    }
+
+    val runnerContext = coroutineContext.minusKey(kotlinx.coroutines.Job) + call.job
+    CoroutineScope(runnerContext).launch {
+      try {
+        val result = try {
+          block()
+        } catch (e: CancellationException) {
+          inFlightMap.remove(key, call)
+          call.deferred.complete(Result.failure(java.io.InterruptedIOException("Request cancelled")))
+          throw e
+        }
+        inFlightMap.remove(key, call)
+        call.deferred.complete(result)
+      } finally {
+        inFlightMap.remove(key, call)
+        if (!call.deferred.isCompleted) {
+          call.deferred.complete(Result.failure(java.io.InterruptedIOException("Request cancelled")))
+        }
+        call.job.complete()
+      }
+    }
+
+    return try {
+      call.deferred.await()
+    } finally {
+      if (call.waiters.decrementAndGet() == 0 && !call.deferred.isCompleted) {
+        inFlightMap.remove(key, call)
+        call.job.cancel()
+      }
+    }
+  }
+
+  internal fun activeTodayAndLiveWaiterCount(day: MatchDay): Int =
+    inFlightTodayAndLive[day.toApiDateParam()]?.waiters?.get() ?: 0
+
+  internal fun hasInFlightTodayAndLive(day: MatchDay): Boolean =
+    inFlightTodayAndLive.containsKey(day.toApiDateParam())
+
+  internal fun activeScores365WaiterCount(dayStr: String): Int =
+    inFlightScores365Days[dayStr]?.waiters?.get() ?: 0
+
+  internal fun hasInFlightScores365Day(dayStr: String): Boolean =
+    inFlightScores365Days.containsKey(dayStr)
 
   suspend fun warmUpCacheOnLaunch(
     referenceToday: MatchDay = MatchDay.today(),
@@ -241,58 +374,150 @@ class FootballRepository(
     }
   }
 
+  private fun <T> retrofit2.Response<T>.toFetchedPayload(): FetchedPayload<T> {
+    if (!isSuccessful) throw HttpException(this)
+    val body = body() ?: throw java.io.IOException("Empty ESPN response body")
+    val meta = NetworkModule.extractResponseMeta(raw())
+    return FetchedPayload(
+      data = body,
+      fetchedAtMs = meta.fetchedAtMs,
+      source = meta.source,
+    )
+  }
+
+  private suspend fun fetchScoreboardPayload(
+    league: String,
+    dates: String,
+  ): FetchedPayload<EspnScoreboardResponse> {
+    val raw = rawApi
+    return if (raw != null) {
+      raw.getScoreboard(league = league, dates = dates).toFetchedPayload()
+    } else {
+      FetchedPayload(
+        data = api.getScoreboard(league = league, dates = dates),
+        fetchedAtMs = 0L,
+        source = FetchSource.UNKNOWN,
+      )
+    }
+  }
+
+  private suspend fun fetchLeagueScoreboardPayload(
+    league: String,
+    dates: String?,
+    limit: Int?,
+  ): FetchedPayload<EspnScoreboardResponse> {
+    val raw = rawApi
+    return if (raw != null) {
+      raw.getLeagueScoreboard(league = league, dates = dates, limit = limit).toFetchedPayload()
+    } else {
+      FetchedPayload(
+        data = api.getLeagueScoreboard(league = league, dates = dates, limit = limit),
+        fetchedAtMs = 0L,
+        source = FetchSource.UNKNOWN,
+      )
+    }
+  }
+
+  private suspend fun fetchMatchSummaryPayload(
+    league: String,
+    eventId: String,
+  ): FetchedPayload<EspnMatchSummaryResponse> {
+    val raw = rawApi
+    return if (raw != null) {
+      raw.getMatchSummary(league = league, eventId = eventId).toFetchedPayload()
+    } else {
+      FetchedPayload(
+        data = api.getMatchSummary(league = league, eventId = eventId),
+        fetchedAtMs = 0L,
+        source = FetchSource.UNKNOWN,
+      )
+    }
+  }
+
+  private suspend fun fetchTeamSchedulePayload(
+    league: String,
+    teamId: String,
+    fixture: Boolean?,
+  ): FetchedPayload<EspnTeamScheduleResponse> {
+    val raw = rawApi
+    return if (raw != null) {
+      raw.getTeamSchedule(league = league, teamId = teamId, fixture = fixture).toFetchedPayload()
+    } else {
+      FetchedPayload(
+        data = api.getTeamSchedule(league = league, teamId = teamId, fixture = fixture),
+        fetchedAtMs = 0L,
+        source = FetchSource.UNKNOWN,
+      )
+    }
+  }
+
+  private fun updateRawScoreboardCacheIfFresher(
+    key: String,
+    payload: FetchedPayload<EspnScoreboardResponse>,
+  ) {
+    val writeNow = clock()
+    rawScoreboardCache.compute(key) { _, existing ->
+      if (existing == null) {
+        CachedRawScoreboard(
+          response = payload.data,
+          cachedAtMs = writeNow,
+          dataFetchedAtMs = payload.fetchedAtMs,
+          source = payload.source,
+        )
+      } else {
+        val existingTs = existing.dataFetchedAtMs
+        val incomingTs = payload.fetchedAtMs
+        val keepExisting = when {
+          existingTs > 0L && incomingTs > 0L -> incomingTs <= existingTs
+          existingTs > 0L && incomingTs <= 0L -> true
+          else -> false
+        }
+        if (keepExisting) {
+          existing
+        } else {
+          CachedRawScoreboard(
+            response = payload.data,
+            cachedAtMs = writeNow,
+            dataFetchedAtMs = incomingTs,
+            source = payload.source,
+          )
+        }
+      }
+    }
+  }
+
   private suspend fun fetchScoreboardCoalesced(
     league: String,
     dates: String,
     forceRefresh: Boolean,
     timeoutMs: Long = 8_000L,
-  ): Result<EspnScoreboardResponse> {
+  ): Result<FetchedPayload<EspnScoreboardResponse>> {
     val key = "$league|$dates"
-    val now = System.currentTimeMillis()
+    val now = clock()
     if (!forceRefresh) {
       rawScoreboardCache[key]?.let { cached ->
-        if ((now - cached.cachedAtMs) < 15_000L) {
-          return Result.success(cached.response)
-        }
-      }
-      inFlightScoreboards[key]?.let { existing ->
-        return existing.await()
-      }
-    }
-
-    val created = CompletableDeferred<Result<EspnScoreboardResponse>>()
-    val active = if (!forceRefresh) {
-      inFlightScoreboards.putIfAbsent(key, created)
-    } else {
-      null
-    }
-    if (active != null) {
-      return active.await()
-    }
-
-    val result = try {
-      runNetworkCatching {
-        withTimeoutOrNull(timeoutMs) {
-          api.getScoreboard(league = league, dates = dates)
-        } ?: throw java.net.SocketTimeoutException("Scoreboard timeout for $league")
-      }.also { res ->
-        res.getOrNull()?.let { response ->
-          rawScoreboardCache[key] = CachedRawScoreboard(
-            response = response,
-            cachedAtMs = System.currentTimeMillis(),
+        if ((now - cached.cachedAtMs) in 0L until 15_000L) {
+          return Result.success(
+            FetchedPayload(
+              data = cached.response,
+              fetchedAtMs = cached.dataFetchedAtMs,
+              source = FetchSource.REPO_CACHE,
+            ),
           )
         }
       }
-    } catch (e: CancellationException) {
-      created.complete(Result.failure(java.io.InterruptedIOException("Scoreboard request cancelled")))
-      throw e
-    } finally {
-      if (!forceRefresh) {
-        inFlightScoreboards.remove(key, created)
+    }
+    return runCoalesced(inFlightScoreboards, key, forceRefresh = forceRefresh) {
+      runNetworkCatching {
+        withTimeoutOrNull(timeoutMs) {
+          fetchScoreboardPayload(league = league, dates = dates)
+        } ?: throw java.net.SocketTimeoutException("Scoreboard timeout for $league")
+      }.also { res ->
+        res.getOrNull()?.let { payload ->
+          updateRawScoreboardCacheIfFresher(key, payload)
+        }
       }
     }
-    created.complete(result)
-    return result
   }
 
   suspend fun getMatchesForDate(
@@ -316,9 +541,14 @@ class FootballRepository(
         forceRefresh = forceRefresh,
         timeoutMs = 7_500L,
       )
-      val allRawCount = allResponseResult.getOrNull()?.events?.size ?: 0
-      val allMatches = allResponseResult.getOrNull()?.let {
-        parseScoreboard(response = it, fallbackSlug = "all")
+      val allPayload = allResponseResult.getOrNull()
+      val allRawCount = allPayload?.data?.events?.size ?: 0
+      val allMatches = allPayload?.let {
+        parseScoreboard(
+          response = it.data,
+          fallbackSlug = "all",
+          fetchedAtMs = it.fetchedAtMs,
+        )
       }.orEmpty()
 
       // Only scan the 19 tracked endpoints when "all" failed, returned empty, neared ESPN's
@@ -332,61 +562,114 @@ class FootballRepository(
 
       if (allMatches.isNotEmpty() && !hasOrphanAllLeagues) {
         val prelimSorted = allMatches.sortedWith(matchComparator)
-        prelimSorted.forEach { matchByIdCache[it.id] = it }
+        prelimSorted.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
         onPreliminaryMatches?.invoke(prelimSorted)
       }
 
-      val combinedMatches = if (!needsTrackedFallback) {
+      var trackedMaxFetchedAtMs = 0L
+      val combinedMatchesRaw = if (!needsTrackedFallback) {
         resolveUnresolvedLeaguesViaSummary(allMatches)
-          .sortedWith(matchComparator)
       } else {
-        coroutineScope {
-          val trackedSemaphore = Semaphore(16)
-          val trackedResults = LeagueCatalog.trackedLeagues.map { config ->
+        val scanSemaphore = Semaphore(16)
+        val trackedResults = coroutineScope {
+          LeagueCatalog.trackedLeagues.map { config ->
             async {
-              trackedSemaphore.withPermit {
+              scanSemaphore.withPermit {
                 fetchScoreboardCoalesced(
                   league = config.slug,
                   dates = dateKey,
                   forceRefresh = forceRefresh,
                   timeoutMs = 3_500L,
-                ).map { response ->
-                  parseScoreboard(response = response, fallbackSlug = config.slug)
+                ).map { payload ->
+                  parseScoreboard(
+                    response = payload.data,
+                    fallbackSlug = config.slug,
+                    fetchedAtMs = payload.fetchedAtMs,
+                  ) to payload.fetchedAtMs
                 }
               }
             }
           }.awaitAll()
+        }
 
-          if (allResponseResult.isFailure && trackedResults.none { it.isSuccess }) {
-            val firstError = trackedResults.firstOrNull { it.isFailure }?.exceptionOrNull()
-              ?: allResponseResult.exceptionOrNull()
+        if (allResponseResult.isFailure && trackedResults.none { it.isSuccess }) {
+          throw (
+            allResponseResult.exceptionOrNull()
+              ?: trackedResults.firstOrNull { it.isFailure }?.exceptionOrNull()
               ?: IllegalStateException("Network error")
-            throw firstError
-          }
+            )
+        }
 
-          val deduped = LinkedHashMap<String, MatchItem>()
-          trackedResults.forEach { result ->
-            result.getOrNull()?.forEach { match ->
+        val deduped = LinkedHashMap<String, MatchItem>()
+        trackedResults.forEach { res ->
+          res.getOrNull()?.let { (matches, payloadTs) ->
+            if (payloadTs > trackedMaxFetchedAtMs) {
+              trackedMaxFetchedAtMs = payloadTs
+            }
+            matches.forEach { match ->
               mergeMatchPreservingLeague(deduped, match)
             }
           }
-          allMatches.forEach { match ->
-            mergeMatchPreservingLeague(deduped, match)
-          }
-
-          val mergedRaw = deduped.values.toList()
-          if (mergedRaw.isNotEmpty() && hasOrphanAllLeagues) {
-            onPreliminaryMatches?.invoke(mergedRaw.sortedWith(matchComparator))
-          }
-
-          resolveUnresolvedLeaguesViaSummary(mergedRaw)
-            .sortedWith(matchComparator)
         }
+        allMatches.forEach { match ->
+          mergeMatchPreservingLeague(deduped, match)
+        }
+        resolveUnresolvedLeaguesViaSummary(deduped.values.toList())
       }
 
-      dateCache[dateKey] = CachedDateMatches(combinedMatches, System.currentTimeMillis())
-      combinedMatches.forEach { matchByIdCache[it.id] = it }
-      Result.success(combinedMatches)
+      val combinedMatches = combinedMatchesRaw.sortedWith(matchComparator)
+      val incomingFeedTs = maxOf(
+        allPayload?.fetchedAtMs ?: 0L,
+        trackedMaxFetchedAtMs,
+        combinedMatches.maxOfOrNull { effectiveFetchedAtMs(it) } ?: 0L,
+      )
+
+      val writeNow = clock()
+      val persistedMatches = dateCache.compute(dateKey) { _, existing ->
+        if (existing == null || (writeNow - existing.cachedAtMs) < 0L) {
+          CachedDateMatches(combinedMatches, writeNow)
+        } else {
+          val existingById = existing.matches.associateBy { it.id }
+          val incomingIds = HashSet<String>(combinedMatches.size)
+          var anyUpdated = false
+          val mergedList = ArrayList<MatchItem>(existing.matches.size + combinedMatches.size)
+          combinedMatches.forEach { incoming ->
+            incomingIds.add(incoming.id)
+            val prev = existingById[incoming.id]
+            if (prev == null) {
+              mergedList.add(incoming)
+              anyUpdated = true
+            } else {
+              val protected = mergeMatchItem(existing = prev, incoming = incoming)
+              mergedList.add(protected)
+              if (protected != prev) anyUpdated = true
+            }
+          }
+          existing.matches.forEach { prev ->
+            if (prev.id !in incomingIds) {
+              val prevTs = effectiveFetchedAtMs(prev)
+              val preserveAbsent = allResponseResult.isFailure ||
+                (prevTs > 0L && (incomingFeedTs <= 0L || prevTs > incomingFeedTs)) ||
+                (prev.status == MatchStatus.LIVE && incomingFeedTs <= 0L)
+              if (preserveAbsent) {
+                mergedList.add(prev)
+              } else {
+                anyUpdated = true
+              }
+            }
+          }
+          val sorted = mergedList.sortedWith(matchComparator)
+          CachedDateMatches(
+            matches = sorted,
+            cachedAtMs = if (anyUpdated) maxOf(existing.cachedAtMs, writeNow) else existing.cachedAtMs,
+          )
+        }
+      }!!.matches
+      persistedMatches.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
+      if (day == MatchDay.today()) {
+        syncLiveSnapshotWithDayMatches(dayMatches = persistedMatches, updatedAtMs = writeNow)
+      }
+      Result.success(persistedMatches)
     } catch (e: Exception) {
       if (e is CancellationException) throw e
       val fallback = getCachedMatchesForDate(day)
@@ -401,9 +684,13 @@ class FootballRepository(
   suspend fun refreshLiveMatches(day: MatchDay): Result<List<MatchItem>> = withContext(Dispatchers.IO) {
     val dateKey = day.toApiDateParam()
     try {
-      val allResponse = api.getScoreboard(league = "all", dates = dateKey)
-      val allRawCount = allResponse.events?.size ?: 0
-      val freshAll = parseScoreboard(response = allResponse, fallbackSlug = "all")
+      val allPayload = fetchScoreboardPayload(league = "all", dates = dateKey)
+      val allRawCount = allPayload.data.events?.size ?: 0
+      val freshAll = parseScoreboard(
+        response = allPayload.data,
+        fallbackSlug = "all",
+        fetchedAtMs = allPayload.fetchedAtMs,
+      )
 
       val existing = getCachedMatchesForDate(day).orEmpty()
       val merged = if (existing.isEmpty()) {
@@ -412,20 +699,7 @@ class FootballRepository(
         val byId = LinkedHashMap<String, MatchItem>(existing.size + freshAll.size)
         existing.forEach { byId[it.id] = it }
         freshAll.forEach { freshMatch ->
-          val prev = byId[freshMatch.id]
-          byId[freshMatch.id] = if (prev != null &&
-            !isGenericLeagueSlug(prev.leagueSlug) &&
-            isGenericLeagueSlug(freshMatch.leagueSlug)
-          ) {
-            freshMatch.copy(
-              leagueSlug = prev.leagueSlug,
-              leagueName = prev.leagueName,
-              leagueArabicName = prev.leagueArabicName,
-              leagueLogoUrl = prev.leagueLogoUrl ?: freshMatch.leagueLogoUrl,
-            )
-          } else {
-            freshMatch
-          }
+          mergeMatchPreservingLeague(byId, freshMatch)
         }
 
         val hasUnresolvedFresh = freshAll.any { isGenericLeagueSlug(it.leagueSlug) }
@@ -441,7 +715,12 @@ class FootballRepository(
               leaguesToRefresh.map { slug ->
                 async {
                   runNetworkCatching {
-                    parseScoreboard(api.getScoreboard(league = slug, dates = dateKey), fallbackSlug = slug)
+                    val payload = fetchScoreboardPayload(league = slug, dates = dateKey)
+                    parseScoreboard(
+                      response = payload.data,
+                      fallbackSlug = slug,
+                      fetchedAtMs = payload.fetchedAtMs,
+                    )
                   }.getOrNull()
                 }
               }.awaitAll().filterNotNull().forEach { list ->
@@ -453,12 +732,364 @@ class FootballRepository(
         byId.values.toList()
       }.sortedWith(matchComparator)
 
-      dateCache[dateKey] = CachedDateMatches(merged, System.currentTimeMillis())
-      merged.forEach { matchByIdCache[it.id] = it }
-      Result.success(merged)
+      val writeNow = clock()
+      val persisted = dateCache.compute(dateKey) { _, existing ->
+        if (existing == null || (writeNow - existing.cachedAtMs) < 0L) {
+          CachedDateMatches(merged, writeNow)
+        } else {
+          val byId = LinkedHashMap<String, MatchItem>(existing.matches.size + merged.size)
+          existing.matches.forEach { byId[it.id] = it }
+          var anyAdvanced = false
+          merged.forEach { incoming ->
+            val prev = byId[incoming.id]
+            if (prev == null) {
+              byId[incoming.id] = incoming
+              anyAdvanced = true
+            } else {
+              val protected = mergeMatchItem(existing = prev, incoming = incoming)
+              byId[incoming.id] = protected
+              if (protected != prev) {
+                anyAdvanced = true
+              }
+            }
+          }
+          val sorted = byId.values.sortedWith(matchComparator)
+          CachedDateMatches(
+            matches = sorted,
+            cachedAtMs = if (anyAdvanced) maxOf(existing.cachedAtMs, writeNow) else existing.cachedAtMs,
+          )
+        }
+      }!!
+      val persistedMatches = persisted.matches
+      persistedMatches.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
+      if (day == MatchDay.today() || cachedLiveSnapshotRef.get() != null) {
+        syncLiveSnapshotWithDayMatches(dayMatches = persistedMatches, updatedAtMs = writeNow)
+      }
+      Result.success(persistedMatches)
     } catch (e: Exception) {
       if (e is CancellationException) throw e
       Result.failure(e)
+    }
+  }
+
+  /**
+   * Unified refresh for today's schedule AND live matches (across today + yesterday carryover).
+   * Fires ONE "all|today" + ONE "all|yesterday" request in parallel and updates dateCache[today],
+   * matchByIdCache, and cachedLiveSnapshot atomically.
+   */
+  suspend fun refreshTodayAndLive(
+    referenceToday: MatchDay = MatchDay.today(),
+    forceRefresh: Boolean = true,
+  ): Result<LiveTodaySyncResult> = withContext(Dispatchers.IO) {
+    val todayParam = referenceToday.toApiDateParam()
+    runCoalesced(inFlightTodayAndLive, todayParam, forceRefresh = forceRefresh) {
+      val yesterday = referenceToday.plusDays(-1)
+      val yesterdayParam = yesterday.toApiDateParam()
+
+      try {
+        triggerLazyCompetitionLogoSyncIfNeeded()
+        val (todayAllRes, yesterdayAllRes) = coroutineScope {
+          val todayDef = async {
+            fetchScoreboardCoalesced(league = "all", dates = todayParam, forceRefresh = forceRefresh, timeoutMs = 7_500L)
+          }
+          val yesterdayDef = async {
+            fetchScoreboardCoalesced(league = "all", dates = yesterdayParam, forceRefresh = forceRefresh, timeoutMs = 7_500L)
+          }
+          todayDef.await() to yesterdayDef.await()
+        }
+
+        val todayPayload = todayAllRes.getOrNull()
+        val yesterdayPayload = yesterdayAllRes.getOrNull()
+        val todayMatches = todayPayload?.let {
+          parseScoreboard(response = it.data, fallbackSlug = "all", fetchedAtMs = it.fetchedAtMs)
+        }.orEmpty()
+        val yesterdayMatches = yesterdayPayload?.let {
+          parseScoreboard(response = it.data, fallbackSlug = "all", fetchedAtMs = it.fetchedAtMs)
+        }.orEmpty()
+
+        val todayRawCount = todayPayload?.data?.events?.size ?: 0
+        val yesterdayRawCount = yesterdayPayload?.data?.events?.size ?: 0
+        val todayHasOrphanAll = todayMatches.any { isOrphanAllSlug(it.leagueSlug) }
+        val yesterdayHasOrphanLive = yesterdayMatches.any {
+          it.status == MatchStatus.LIVE && isOrphanAllSlug(it.leagueSlug)
+        }
+
+        val todayNeedsTracked = todayAllRes.isFailure ||
+          todayMatches.isEmpty() ||
+          todayRawCount >= 90 ||
+          todayHasOrphanAll
+        val yesterdayNeedsTracked = yesterdayAllRes.isFailure ||
+          yesterdayRawCount >= 85 ||
+          yesterdayHasOrphanLive ||
+          (todayNeedsTracked && yesterdayMatches.isEmpty())
+
+        val (trackedTodayResults, trackedYesterdayResults) = if (todayNeedsTracked || yesterdayNeedsTracked) {
+          val scanSemaphore = Semaphore(16)
+          coroutineScope {
+            val todayDef = if (todayNeedsTracked) {
+              LeagueCatalog.trackedLeagues.map { config ->
+                async {
+                  scanSemaphore.withPermit {
+                    fetchScoreboardCoalesced(
+                      league = config.slug,
+                      dates = todayParam,
+                      forceRefresh = forceRefresh,
+                      timeoutMs = 3_500L,
+                    ).map { payload ->
+                      parseScoreboard(
+                        response = payload.data,
+                        fallbackSlug = config.slug,
+                        fetchedAtMs = payload.fetchedAtMs,
+                      )
+                    }
+                  }
+                }
+              }
+            } else {
+              emptyList()
+            }
+            val yesterdayDef = if (yesterdayNeedsTracked) {
+              LeagueCatalog.trackedLeagues.map { config ->
+                async {
+                  scanSemaphore.withPermit {
+                    fetchScoreboardCoalesced(
+                      league = config.slug,
+                      dates = yesterdayParam,
+                      forceRefresh = forceRefresh,
+                      timeoutMs = 3_500L,
+                    ).map { payload ->
+                      parseScoreboard(
+                        response = payload.data,
+                        fallbackSlug = config.slug,
+                        fetchedAtMs = payload.fetchedAtMs,
+                      )
+                    }
+                  }
+                }
+              }
+            } else {
+              emptyList()
+            }
+            todayDef.awaitAll() to yesterdayDef.awaitAll()
+          }
+        } else {
+          emptyList<Result<List<MatchItem>>>() to emptyList<Result<List<MatchItem>>>()
+        }
+
+        val todayFailedCompletely = todayAllRes.isFailure && trackedTodayResults.none { it.isSuccess }
+        val yesterdayFailedCompletely = yesterdayAllRes.isFailure && trackedYesterdayResults.none { it.isSuccess }
+        if (todayFailedCompletely && yesterdayFailedCompletely) {
+          val firstError = todayAllRes.exceptionOrNull()
+            ?: yesterdayAllRes.exceptionOrNull()
+            ?: IllegalStateException("Network error")
+          throw firstError
+        }
+
+        val existingTodayById = getCachedMatchesForDate(referenceToday).orEmpty().associateBy { it.id }
+
+        val dedupedToday = LinkedHashMap<String, MatchItem>()
+        trackedTodayResults.forEach { res ->
+          res.getOrNull()?.forEach { match ->
+            mergeMatchPreservingLeague(dedupedToday, match)
+          }
+        }
+        todayMatches.forEach { match ->
+          mergeMatchPreservingLeague(dedupedToday, match)
+        }
+        val todayWithIdentity = dedupedToday.values.map { fresh ->
+          val prev = existingTodayById[fresh.id] ?: matchByIdCache[fresh.id]
+          if (prev != null) mergeMatchItem(existing = prev, incoming = fresh) else fresh
+        }
+
+        val dedupedLive = LinkedHashMap<String, MatchItem>()
+        todayWithIdentity.forEach { match ->
+          if (match.status == MatchStatus.LIVE) {
+            mergeMatchPreservingLeague(dedupedLive, match)
+          }
+        }
+        trackedYesterdayResults.forEach { res ->
+          res.getOrNull()?.forEach { match ->
+            if (match.status == MatchStatus.LIVE) {
+              mergeMatchPreservingLeague(dedupedLive, match)
+            }
+          }
+        }
+        yesterdayMatches.forEach { match ->
+          if (match.status == MatchStatus.LIVE) {
+            mergeMatchPreservingLeague(dedupedLive, match)
+          }
+        }
+
+        val unresolvedToResolve = (todayWithIdentity + dedupedLive.values).distinctBy { it.id }
+        val resolvedById = resolveUnresolvedLeaguesViaSummary(unresolvedToResolve).associateBy { it.id }
+
+        val finalToday = if (!todayFailedCompletely) {
+          todayWithIdentity
+            .map { resolvedById[it.id] ?: it }
+            .sortedWith(matchComparator)
+        } else {
+          getCachedMatchesForDate(referenceToday).orEmpty()
+        }
+
+        val finalLive = dedupedLive.values
+          .map { resolvedById[it.id] ?: it }
+          .map { match ->
+            val prev = matchByIdCache[match.id]
+            if (prev != null) mergeMatchItem(existing = prev, incoming = match) else match
+          }
+          .filter { it.status == MatchStatus.LIVE }
+          .sortedWith(matchComparator)
+
+        val allYesterdayById = LinkedHashMap<String, MatchItem>()
+        trackedYesterdayResults.forEach { res ->
+          res.getOrNull()?.forEach { match -> mergeMatchPreservingLeague(allYesterdayById, match) }
+        }
+        yesterdayMatches.forEach { match -> mergeMatchPreservingLeague(allYesterdayById, match) }
+
+        val todayFetchedAtMs = todayPayload?.fetchedAtMs ?: 0L
+        val yesterdayFetchedAtMs = yesterdayPayload?.fetchedAtMs ?: 0L
+        val feedMaxFetchedAtMs = maxOf(
+          todayFetchedAtMs,
+          yesterdayFetchedAtMs,
+          finalToday.maxOfOrNull { effectiveFetchedAtMs(it) } ?: 0L,
+          allYesterdayById.values.maxOfOrNull { effectiveFetchedAtMs(it) } ?: 0L,
+        )
+
+        val writeNow = clock()
+        val persistedToday = if (!todayFailedCompletely) {
+          val entry = dateCache.compute(todayParam) { _, existing ->
+            if (existing == null || (writeNow - existing.cachedAtMs) < 0L) {
+              CachedDateMatches(finalToday, writeNow)
+            } else {
+              val existingById = existing.matches.associateBy { it.id }
+              val incomingIds = HashSet<String>(finalToday.size)
+              var anyUpdated = false
+              val mergedList = ArrayList<MatchItem>(existing.matches.size + finalToday.size)
+              finalToday.forEach { incoming ->
+                incomingIds.add(incoming.id)
+                val prev = existingById[incoming.id]
+                if (prev == null) {
+                  mergedList.add(incoming)
+                  anyUpdated = true
+                } else {
+                  val protected = mergeMatchItem(existing = prev, incoming = incoming)
+                  mergedList.add(protected)
+                  if (protected != prev) anyUpdated = true
+                }
+              }
+              val todayFeedTs = maxOf(
+                todayFetchedAtMs,
+                finalToday.maxOfOrNull { effectiveFetchedAtMs(it) } ?: 0L,
+              )
+              existing.matches.forEach { prev ->
+                if (prev.id !in incomingIds) {
+                  val prevTs = effectiveFetchedAtMs(prev)
+                  val preserveAbsent = todayAllRes.isFailure ||
+                    (prevTs > 0L && (todayFeedTs <= 0L || prevTs > todayFeedTs)) ||
+                    (prev.status == MatchStatus.LIVE && todayFeedTs <= 0L)
+                  if (preserveAbsent) {
+                    mergedList.add(prev)
+                  } else {
+                    anyUpdated = true
+                  }
+                }
+              }
+              val sorted = mergedList.sortedWith(matchComparator)
+              CachedDateMatches(
+                matches = sorted,
+                cachedAtMs = if (anyUpdated) maxOf(existing.cachedAtMs, writeNow) else existing.cachedAtMs,
+              )
+            }
+          }!!
+          entry.matches.also { list ->
+            list.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
+          }
+        } else {
+          finalToday
+        }
+
+        val incomingLiveContextById = LinkedHashMap<String, MatchItem>()
+        allYesterdayById.values.forEach { match ->
+          mergeMatchPreservingLeague(incomingLiveContextById, resolvedById[match.id] ?: match)
+        }
+        persistedToday.forEach { match ->
+          mergeMatchPreservingLeague(incomingLiveContextById, match)
+        }
+        finalLive.forEach { match ->
+          mergeMatchPreservingLeague(incomingLiveContextById, match)
+        }
+
+        val bothFeedsSucceeded = !todayFailedCompletely && !yesterdayFailedCompletely
+        val minSucceededFeedTs = when {
+          todayFailedCompletely -> yesterdayFetchedAtMs
+          yesterdayFailedCompletely -> todayFetchedAtMs
+          else -> minOf(todayFetchedAtMs, yesterdayFetchedAtMs)
+        }
+
+        val persistedLive = cachedLiveSnapshotRef.updateAndGet { current ->
+          val mergedLive = LinkedHashMap<String, MatchItem>()
+          val handledIds = HashSet<String>()
+          var rejectedStale = false
+          current?.matches.orEmpty().forEach { oldLive ->
+            handledIds.add(oldLive.id)
+            val incoming = incomingLiveContextById[oldLive.id]
+            if (incoming != null) {
+              val merged = mergeMatchItem(existing = oldLive, incoming = incoming)
+              if (merged == oldLive && incoming != oldLive) {
+                rejectedStale = true
+              }
+              if (merged.status == MatchStatus.LIVE) {
+                mergedLive[merged.id] = merged
+              }
+            } else {
+              val oldTs = effectiveFetchedAtMs(oldLive)
+              val canSafelyDropAbsent = bothFeedsSucceeded &&
+                minSucceededFeedTs > 0L &&
+                oldTs > 0L &&
+                minSucceededFeedTs > oldTs
+              if (!canSafelyDropAbsent) {
+                mergedLive[oldLive.id] = oldLive
+              }
+            }
+          }
+          finalLive.forEach { match ->
+            if (match.id !in handledIds && match.status == MatchStatus.LIVE) {
+              val existingGlobal = matchByIdCache[match.id]
+              val merged = if (existingGlobal != null) mergeMatchItem(existing = existingGlobal, incoming = match) else match
+              if (merged.status == MatchStatus.LIVE) {
+                mergeMatchPreservingLeague(mergedLive, merged)
+              }
+            }
+          }
+          val sortedLive = mergedLive.values.sortedWith(matchComparator)
+          val newCachedAtMs = when {
+            current == null || (writeNow - current.cachedAtMs) < 0L -> writeNow
+            rejectedStale && sortedLive == current.matches -> current.cachedAtMs
+            else -> maxOf(current.cachedAtMs, writeNow)
+          }
+          CachedLiveMatches(
+            matches = sortedLive,
+            cachedAtMs = newCachedAtMs,
+          )
+        }!!.matches
+
+        persistedLive.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
+        Result.success(
+          LiveTodaySyncResult(
+            todayMatches = persistedToday,
+            liveMatches = persistedLive,
+          ),
+        )
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        val cachedToday = getCachedMatchesForDate(referenceToday)
+        val cachedLive = getCachedLiveMatches()
+        if (cachedToday != null && cachedLive != null) {
+          Result.success(LiveTodaySyncResult(todayMatches = cachedToday, liveMatches = cachedLive))
+        } else {
+          Result.failure(e)
+        }
+      }
     }
   }
 
@@ -471,9 +1102,9 @@ class FootballRepository(
     forceRefresh: Boolean = false,
     referenceToday: MatchDay = MatchDay.today(),
   ): Result<List<MatchItem>> = withContext(Dispatchers.IO) {
-    val now = System.currentTimeMillis()
-    val cached = cachedLiveSnapshot
-    if (!forceRefresh && cached != null && (now - cached.cachedAtMs) < 20_000L) {
+    val now = clock()
+    val cached = cachedLiveSnapshotRef.get()
+    if (!forceRefresh && cached != null && (now - cached.cachedAtMs) in 0L until 20_000L) {
       return@withContext Result.success(cached.matches)
     }
 
@@ -492,14 +1123,18 @@ class FootballRepository(
         todayDef.await() to yesterdayDef.await()
       }
 
-      val todayResp = todayAllRes.getOrNull()
-      val yesterdayResp = yesterdayAllRes.getOrNull()
-      val todayMatches = todayResp?.let { parseScoreboard(response = it, fallbackSlug = "all") }.orEmpty()
-      val yesterdayMatches = yesterdayResp?.let { parseScoreboard(response = it, fallbackSlug = "all") }.orEmpty()
+      val todayPayload = todayAllRes.getOrNull()
+      val yesterdayPayload = yesterdayAllRes.getOrNull()
+      val todayMatches = todayPayload?.let {
+        parseScoreboard(response = it.data, fallbackSlug = "all", fetchedAtMs = it.fetchedAtMs)
+      }.orEmpty()
+      val yesterdayMatches = yesterdayPayload?.let {
+        parseScoreboard(response = it.data, fallbackSlug = "all", fetchedAtMs = it.fetchedAtMs)
+      }.orEmpty()
 
       val allFailed = todayAllRes.isFailure && yesterdayAllRes.isFailure
-      val todayRawCount = todayResp?.events?.size ?: 0
-      val yesterdayRawCount = yesterdayResp?.events?.size ?: 0
+      val todayRawCount = todayPayload?.data?.events?.size ?: 0
+      val yesterdayRawCount = yesterdayPayload?.data?.events?.size ?: 0
       val hasOrphanLiveAll = (todayMatches + yesterdayMatches).any {
         it.status == MatchStatus.LIVE && isOrphanAllSlug(it.leagueSlug)
       }
@@ -521,8 +1156,12 @@ class FootballRepository(
                   dates = todayParam,
                   forceRefresh = forceRefresh,
                   timeoutMs = 3_500L,
-                ).getOrNull()?.let { response ->
-                  parseScoreboard(response = response, fallbackSlug = config.slug)
+                ).getOrNull()?.let { payload ->
+                  parseScoreboard(
+                    response = payload.data,
+                    fallbackSlug = config.slug,
+                    fetchedAtMs = payload.fetchedAtMs,
+                  )
                 }.orEmpty()
               }
             }
@@ -538,8 +1177,12 @@ class FootballRepository(
                     dates = yesterdayParam,
                     forceRefresh = forceRefresh,
                     timeoutMs = 3_500L,
-                  ).getOrNull()?.let { response ->
-                    parseScoreboard(response = response, fallbackSlug = config.slug)
+                  ).getOrNull()?.let { payload ->
+                    parseScoreboard(
+                      response = payload.data,
+                      fallbackSlug = config.slug,
+                      fetchedAtMs = payload.fetchedAtMs,
+                    )
                   }.orEmpty()
                 }
               }
@@ -573,13 +1216,64 @@ class FootballRepository(
       }
 
       val resolvedLive = resolveUnresolvedLeaguesViaSummary(dedupedLive.values.toList())
-      resolvedLive.forEach { matchByIdCache[it.id] = it }
+      val mergedResolvedLive = resolvedLive.map { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
+        .filter { it.status == MatchStatus.LIVE }
 
-      val liveList = resolvedLive.sortedWith(matchComparator)
-      cachedLiveSnapshot = CachedLiveMatches(
-        matches = liveList,
-        cachedAtMs = System.currentTimeMillis(),
+      val writeNow = clock()
+      syncTodayDateCacheIfPresent(
+        todayParam = todayParam,
+        incomingMatches = todayMatches + mergedResolvedLive,
+        updatedAtMs = writeNow,
       )
+
+      val incomingAllById = LinkedHashMap<String, MatchItem>()
+      (todayMatches + yesterdayMatches + extraTrackedMatches + mergedResolvedLive).forEach { match ->
+        mergeMatchPreservingLeague(incomingAllById, match)
+      }
+      val todayFailed = todayAllRes.isFailure && extraTrackedMatches.isEmpty()
+      val yesterdayFailed = yesterdayAllRes.isFailure && extraTrackedMatches.isEmpty()
+      val bothSucceeded = !todayFailed && !yesterdayFailed
+      val minFeedTs = minOf(todayPayload?.fetchedAtMs ?: 0L, yesterdayPayload?.fetchedAtMs ?: 0L)
+
+      val liveList = cachedLiveSnapshotRef.updateAndGet { current ->
+        val mergedLive = LinkedHashMap<String, MatchItem>()
+        val handledIds = HashSet<String>()
+        var rejectedStale = false
+        current?.matches.orEmpty().forEach { oldLive ->
+          handledIds.add(oldLive.id)
+          val incoming = incomingAllById[oldLive.id]
+          if (incoming != null) {
+            val merged = mergeMatchItem(existing = oldLive, incoming = incoming)
+            if (merged == oldLive && incoming != oldLive) {
+              rejectedStale = true
+            }
+            if (merged.status == MatchStatus.LIVE) {
+              mergedLive[merged.id] = merged
+            }
+          } else {
+            val oldTs = effectiveFetchedAtMs(oldLive)
+            val canSafelyDropAbsent = bothSucceeded && minFeedTs > 0L && oldTs > 0L && minFeedTs > oldTs
+            if (!canSafelyDropAbsent) {
+              mergedLive[oldLive.id] = oldLive
+            }
+          }
+        }
+        mergedResolvedLive.forEach { match ->
+          if (match.id !in handledIds && match.status == MatchStatus.LIVE) {
+            mergeMatchPreservingLeague(mergedLive, match)
+          }
+        }
+        val sortedLive = mergedLive.values.sortedWith(matchComparator)
+        val newCachedAtMs = when {
+          current == null || (writeNow - current.cachedAtMs) < 0L -> writeNow
+          rejectedStale && sortedLive == current.matches -> current.cachedAtMs
+          else -> maxOf(current.cachedAtMs, writeNow)
+        }
+        CachedLiveMatches(
+          matches = sortedLive,
+          cachedAtMs = newCachedAtMs,
+        )
+      }!!.matches
       Result.success(liveList)
     } catch (e: Exception) {
       if (e is CancellationException) throw e
@@ -588,18 +1282,102 @@ class FootballRepository(
     }
   }
 
+  private fun syncTodayDateCacheIfPresent(
+    todayParam: String,
+    incomingMatches: List<MatchItem>,
+    updatedAtMs: Long,
+  ) {
+    if (incomingMatches.isEmpty()) return
+    val incomingById = LinkedHashMap<String, MatchItem>(incomingMatches.size)
+    incomingMatches.forEach { mergeMatchPreservingLeague(incomingById, it) }
+
+    dateCache.computeIfPresent(todayParam) { _, existing ->
+      var updatedAny = false
+      val mergedList = existing.matches.map { prev ->
+        val incoming = incomingById[prev.id]
+        if (incoming == null) {
+          prev
+        } else {
+          val merged = mergeMatchItem(existing = prev, incoming = incoming)
+          if (merged != prev) {
+            updatedAny = true
+          }
+          merged
+        }
+      }
+      if (!updatedAny) {
+        existing
+      } else {
+        CachedDateMatches(
+          matches = mergedList.sortedWith(matchComparator),
+          cachedAtMs = existing.cachedAtMs.coerceAtLeast(updatedAtMs),
+        )
+      }
+    }
+  }
+
+  private fun syncLiveSnapshotWithDayMatches(
+    dayMatches: List<MatchItem>,
+    updatedAtMs: Long,
+  ) {
+    val dayById = dayMatches.associateBy { it.id }
+    cachedLiveSnapshotRef.updateAndGet { current ->
+      if (current == null && dayMatches.none { it.status == MatchStatus.LIVE }) {
+        return@updateAndGet null
+      }
+      val prevLive = current?.matches.orEmpty()
+      val mergedLive = LinkedHashMap<String, MatchItem>()
+      val handledIds = HashSet<String>()
+      var rejectedStale = false
+      prevLive.forEach { oldLive ->
+        handledIds.add(oldLive.id)
+        val updated = dayById[oldLive.id]
+        val merged = if (updated != null) {
+          val m = mergeMatchItem(existing = oldLive, incoming = updated)
+          if (m == oldLive && updated != oldLive) {
+            rejectedStale = true
+          }
+          m
+        } else {
+          oldLive
+        }
+        if (merged.status == MatchStatus.LIVE) {
+          mergedLive[merged.id] = merged
+        }
+      }
+      dayMatches.forEach { match ->
+        if (match.id !in handledIds && match.status == MatchStatus.LIVE) {
+          mergeMatchPreservingLeague(mergedLive, match)
+        }
+      }
+      val sortedLive = mergedLive.values.sortedWith(matchComparator)
+      val newCachedAtMs = when {
+        current == null || (updatedAtMs - current.cachedAtMs) < 0L -> updatedAtMs
+        sortedLive != current.matches -> maxOf(current.cachedAtMs, updatedAtMs)
+        rejectedStale -> current.cachedAtMs
+        else -> current.cachedAtMs
+      }
+      CachedLiveMatches(
+        matches = sortedLive,
+        cachedAtMs = newCachedAtMs,
+      )
+    }
+  }
+
   fun getCachedMatchesForDate(day: MatchDay): List<MatchItem>? =
     dateCache[day.toApiDateParam()]?.matches
 
-  fun isDateCacheFresh(day: MatchDay, nowMs: Long = System.currentTimeMillis()): Boolean {
+  fun isDateCacheFresh(day: MatchDay, nowMs: Long? = null): Boolean {
+    val effectiveNow = nowMs ?: clock()
     val entry = dateCache[day.toApiDateParam()] ?: return false
-    val ageMs = nowMs - entry.cachedAtMs
+    val ageMs = effectiveNow - entry.cachedAtMs
     if (ageMs < 0L) return false
     return if (day == MatchDay.today()) {
       val hasActiveOrImminent = entry.matches.any {
         it.status == MatchStatus.LIVE ||
+          it.status == MatchStatus.SUSPENDED ||
           (it.status == MatchStatus.UPCOMING &&
-            it.epochMillis in (nowMs - 600_000L)..(nowMs + 1_200_000L))
+            it.epochMillis in (effectiveNow - 3 * 3_600_000L)..(effectiveNow + 1_200_000L))
       }
       ageMs < if (hasActiveOrImminent) 45_000L else 180_000L
     } else {
@@ -607,10 +1385,10 @@ class FootballRepository(
     }
   }
 
-  fun getCachedLiveMatches(): List<MatchItem>? = cachedLiveSnapshot?.matches
+  fun getCachedLiveMatches(): List<MatchItem>? = cachedLiveSnapshotRef.get()?.matches
 
-  fun isLiveCacheFresh(ttlMs: Long = 20_000L, nowMs: Long = System.currentTimeMillis()): Boolean {
-    val entry = cachedLiveSnapshot ?: return false
+  fun isLiveCacheFresh(ttlMs: Long = 20_000L, nowMs: Long = clock()): Boolean {
+    val entry = cachedLiveSnapshotRef.get() ?: return false
     return (nowMs - entry.cachedAtMs) in 0L until ttlMs
   }
 
@@ -618,19 +1396,50 @@ class FootballRepository(
 
   fun getCachedMatchDetail(eventId: String): MatchDetailData? = matchDetailCache[eventId]?.data
 
-  fun isMatchDetailFresh(eventId: String, ttlMs: Long = 30_000L): Boolean {
+  fun isMatchDetailFresh(
+    eventId: String,
+    ttlMs: Long = 30_000L,
+    nowMs: Long = clock(),
+  ): Boolean {
     val entry = matchDetailCache[eventId] ?: return false
-    return (System.currentTimeMillis() - entry.cachedAtMs) < ttlMs
+    val ageMs = nowMs - entry.cachedAtMs
+    if (ageMs !in 0L until ttlMs) return false
+    val newerMatch = matchByIdCache[eventId]
+    if (newerMatch != null) {
+      val detailMatch = entry.data.match
+      if ((newerMatch.fetchedAtMs > 0L && (detailMatch.fetchedAtMs <= 0L || detailMatch.fetchedAtMs < newerMatch.fetchedAtMs)) ||
+        newerMatch.status != detailMatch.status ||
+        newerMatch.homeTeam.score != detailMatch.homeTeam.score ||
+        newerMatch.awayTeam.score != detailMatch.awayTeam.score
+      ) {
+        return false
+      }
+    }
+    return true
   }
 
   fun recommendedDetailTtlMs(
     detail: MatchDetailData?,
-    nowMs: Long = System.currentTimeMillis(),
+    nowMs: Long = clock(),
   ): Long {
     if (detail == null) return 0L
     val match = detail.match
-    if (match.status == MatchStatus.FINISHED || match.status == MatchStatus.POSTPONED) {
+    if (match.status == MatchStatus.FINISHED ||
+      match.status == MatchStatus.CANCELED
+    ) {
       return 30 * 60_000L
+    }
+    if (match.status == MatchStatus.POSTPONED) {
+      return 4 * 60_000L
+    }
+    if (match.status == MatchStatus.ABANDONED) {
+      return 5 * 60_000L
+    }
+    if (match.status == MatchStatus.SUSPENDED) {
+      return 50_000L
+    }
+    if (match.status == MatchStatus.UNKNOWN) {
+      return 3 * 60_000L
     }
     if (match.status == MatchStatus.LIVE) {
       return 25_000L
@@ -653,11 +1462,16 @@ class FootballRepository(
   fun isLeagueSeasonFresh(
     leagueSlug: String,
     ttlMs: Long = 30 * 60_000L,
-    nowMs: Long = System.currentTimeMillis(),
+    nowMs: Long = clock(),
   ): Boolean {
     val effectiveSlug = canonicalLeagueQuerySlug(leagueSlug)
     val entry = leagueSeasonCache[effectiveSlug] ?: leagueSeasonCache[leagueSlug] ?: return false
-    return (nowMs - entry.cachedAtMs) in 0L until ttlMs
+    val hasLiveMatch = entry.schedule.matches.any { it.status == MatchStatus.LIVE } ||
+      matchByIdCache.values.any {
+        LeagueCatalog.canonicalSlugOrSelf(it.leagueSlug) == effectiveSlug && it.status == MatchStatus.LIVE
+      }
+    val effectiveTtl = if (hasLiveMatch) minOf(ttlMs, 90_000L) else ttlMs
+    return (nowMs - entry.cachedAtMs) in 0L until effectiveTtl
   }
 
   fun getCachedLeagueStandings(leagueSlug: String): LeagueStandingsData? {
@@ -668,11 +1482,15 @@ class FootballRepository(
   fun isLeagueStandingsFresh(
     leagueSlug: String,
     ttlMs: Long = 30 * 60_000L,
-    nowMs: Long = System.currentTimeMillis(),
+    nowMs: Long = clock(),
   ): Boolean {
     val effectiveSlug = canonicalLeagueQuerySlug(leagueSlug)
     val entry = leagueStandingsCache[effectiveSlug] ?: leagueStandingsCache[leagueSlug] ?: return false
-    return (nowMs - entry.cachedAtMs) in 0L until ttlMs
+    val hasLiveLeagueMatch = matchByIdCache.values.any {
+      LeagueCatalog.canonicalSlugOrSelf(it.leagueSlug) == effectiveSlug && it.status == MatchStatus.LIVE
+    }
+    val effectiveTtl = if (hasLiveLeagueMatch) minOf(ttlMs, 120_000L) else ttlMs
+    return (nowMs - entry.cachedAtMs) in 0L until effectiveTtl
   }
 
   fun getCachedTeamSeason(teamId: String): TeamSeasonSchedule? = teamSeasonCache[teamId]?.schedule
@@ -680,10 +1498,15 @@ class FootballRepository(
   fun isTeamSeasonFresh(
     teamId: String,
     ttlMs: Long = 30 * 60_000L,
-    nowMs: Long = System.currentTimeMillis(),
+    nowMs: Long = clock(),
   ): Boolean {
     val entry = teamSeasonCache[teamId] ?: return false
-    return (nowMs - entry.cachedAtMs) in 0L until ttlMs
+    val hasLiveMatch = entry.schedule.matches.any { it.status == MatchStatus.LIVE } ||
+      matchByIdCache.values.any {
+        (it.homeTeam.id == teamId || it.awayTeam.id == teamId) && it.status == MatchStatus.LIVE
+      }
+    val effectiveTtl = if (hasLiveMatch) minOf(ttlMs, 90_000L) else ttlMs
+    return (nowMs - entry.cachedAtMs) in 0L until effectiveTtl
   }
 
   fun getCachedTeamInfo(teamId: String): TeamInfo? {
@@ -718,55 +1541,57 @@ class FootballRepository(
       }
     }
 
-    try {
-      val response = api.getLeagueStandings(league = effectiveSlug)
-      val groups = parseStandingsGroups(response = response, leagueSlug = effectiveSlug)
-      val cachedSeason = getCachedLeagueSeason(effectiveSlug)
-      val resolvedName = LeagueCatalog.arabicLeagueName(
-        effectiveSlug,
-        response.name ?: cachedSeason?.leagueArabicName ?: effectiveSlug,
-      )
-      val resolvedLogo = cachedSeason?.leagueLogoUrl
-        ?: LeagueCatalog.fallbackLeagueLogoUrl(effectiveSlug)
-      val rawSeasonLabel = response.children
-        ?.firstNotNullOfOrNull { it.standings?.seasonDisplayName?.takeIf { s -> s.isNotBlank() } }
-        ?: response.standings?.seasonDisplayName?.takeIf { it.isNotBlank() }
-      val seasonLabel = formatArabicSeasonLabel(rawSeasonLabel, effectiveSlug)
-
-      val data = LeagueStandingsData(
-        leagueSlug = effectiveSlug,
-        leagueArabicName = resolvedName,
-        leagueLogoUrl = resolvedLogo,
-        seasonDisplayName = seasonLabel,
-        groups = groups,
-      )
-      if (groups.any { it.entries.isNotEmpty() }) {
-        leagueStandingsCache[effectiveSlug] = CachedLeagueStandings(data, System.currentTimeMillis())
-      }
-      Result.success(data)
-    } catch (e: HttpException) {
-      if (e.code() == 400 || e.code() == 404) {
+    runCoalesced(inFlightStandings, effectiveSlug, forceRefresh = forceRefresh) {
+      try {
+        val response = api.getLeagueStandings(league = effectiveSlug)
+        val groups = parseStandingsGroups(response = response, leagueSlug = effectiveSlug)
         val cachedSeason = getCachedLeagueSeason(effectiveSlug)
-        val emptyData = LeagueStandingsData(
-          leagueSlug = effectiveSlug,
-          leagueArabicName = LeagueCatalog.arabicLeagueName(
-            effectiveSlug,
-            cachedSeason?.leagueArabicName ?: effectiveSlug,
-          ),
-          leagueLogoUrl = cachedSeason?.leagueLogoUrl
-            ?: LeagueCatalog.fallbackLeagueLogoUrl(effectiveSlug),
-          seasonDisplayName = null,
-          groups = emptyList(),
+        val resolvedName = LeagueCatalog.arabicLeagueName(
+          effectiveSlug,
+          response.name ?: cachedSeason?.leagueArabicName ?: effectiveSlug,
         )
-        Result.success(emptyData)
-      } else {
+        val resolvedLogo = cachedSeason?.leagueLogoUrl
+          ?: LeagueCatalog.fallbackLeagueLogoUrl(effectiveSlug)
+        val rawSeasonLabel = response.children
+          ?.firstNotNullOfOrNull { it.standings?.seasonDisplayName?.takeIf { s -> s.isNotBlank() } }
+          ?: response.standings?.seasonDisplayName?.takeIf { it.isNotBlank() }
+        val seasonLabel = formatArabicSeasonLabel(rawSeasonLabel, effectiveSlug)
+
+        val data = LeagueStandingsData(
+          leagueSlug = effectiveSlug,
+          leagueArabicName = resolvedName,
+          leagueLogoUrl = resolvedLogo,
+          seasonDisplayName = seasonLabel,
+          groups = groups,
+        )
+        if (groups.any { it.entries.isNotEmpty() }) {
+          leagueStandingsCache[effectiveSlug] = CachedLeagueStandings(data, clock())
+        }
+        Result.success(data)
+      } catch (e: HttpException) {
+        if (e.code() == 400 || e.code() == 404) {
+          val cachedSeason = getCachedLeagueSeason(effectiveSlug)
+          val emptyData = LeagueStandingsData(
+            leagueSlug = effectiveSlug,
+            leagueArabicName = LeagueCatalog.arabicLeagueName(
+              effectiveSlug,
+              cachedSeason?.leagueArabicName ?: effectiveSlug,
+            ),
+            leagueLogoUrl = cachedSeason?.leagueLogoUrl
+              ?: LeagueCatalog.fallbackLeagueLogoUrl(effectiveSlug),
+            seasonDisplayName = null,
+            groups = emptyList(),
+          )
+          Result.success(emptyData)
+        } else {
+          val cached = getCachedLeagueStandings(effectiveSlug)
+          if (cached != null) Result.success(cached) else Result.failure(e)
+        }
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
         val cached = getCachedLeagueStandings(effectiveSlug)
         if (cached != null) Result.success(cached) else Result.failure(e)
       }
-    } catch (e: Exception) {
-      if (e is CancellationException) throw e
-      val cached = getCachedLeagueStandings(effectiveSlug)
-      if (cached != null) Result.success(cached) else Result.failure(e)
     }
   }
 
@@ -879,31 +1704,32 @@ class FootballRepository(
     teamLogoUrl: String? = null,
     forceRefresh: Boolean = false,
   ): Result<TeamSeasonSchedule> = withContext(Dispatchers.IO) {
-    if (!forceRefresh && isTeamSeasonFresh(teamId)) {
-      getCachedTeamSeason(teamId)?.let { cached ->
+    val cleanTeamId = teamId.trim()
+    if (!forceRefresh && isTeamSeasonFresh(cleanTeamId)) {
+      getCachedTeamSeason(cleanTeamId)?.let { cached ->
         return@withContext Result.success(cached)
       }
     }
 
-    try {
-      val cleanTeamId = teamId.trim()
-      val canonicalHintSlug = LeagueCatalog.canonicalSlugOrSelf(hintLeagueSlug).ifBlank { "all" }
+    runCoalesced(inFlightTeamSeasons, cleanTeamId, forceRefresh = forceRefresh) {
+      try {
+        val canonicalHintSlug = LeagueCatalog.canonicalSlugOrSelf(hintLeagueSlug).ifBlank { "all" }
       val (pastAllRes, upcomingAllRes) = coroutineScope {
         val pastDeferred = async {
-          runNetworkCatching { api.getTeamSchedule(league = "all", teamId = cleanTeamId, fixture = null) }
+          runNetworkCatching { fetchTeamSchedulePayload(league = "all", teamId = cleanTeamId, fixture = null) }
         }
         val upcomingDeferred = async {
-          runNetworkCatching { api.getTeamSchedule(league = "all", teamId = cleanTeamId, fixture = true) }
+          runNetworkCatching { fetchTeamSchedulePayload(league = "all", teamId = cleanTeamId, fixture = true) }
         }
         pastDeferred.await() to upcomingDeferred.await()
       }
 
-      val initialResponses = mutableListOf<EspnTeamScheduleResponse>()
+      val initialResponses = mutableListOf<FetchedPayload<EspnTeamScheduleResponse>>()
       pastAllRes.getOrNull()?.let { initialResponses += it }
       upcomingAllRes.getOrNull()?.let { initialResponses += it }
 
-      val totalAllEvents = initialResponses.sumOf { it.events?.size ?: 0 }
-      val upcomingAllEvents = upcomingAllRes.getOrNull()?.events?.size ?: 0
+      val totalAllEvents = initialResponses.sumOf { it.data.events?.size ?: 0 }
+      val upcomingAllEvents = upcomingAllRes.getOrNull()?.data?.events?.size ?: 0
       val allFailed = pastAllRes.isFailure && upcomingAllRes.isFailure
       val needsHintAll = allFailed || totalAllEvents == 0
       val needsHintUpcomingOnly = !needsHintAll && (upcomingAllRes.isFailure || upcomingAllEvents == 0)
@@ -914,10 +1740,10 @@ class FootballRepository(
       ) {
         val (hintPastRes, hintUpcomingRes) = coroutineScope {
           val pastDef = async {
-            runNetworkCatching { api.getTeamSchedule(league = canonicalHintSlug, teamId = cleanTeamId, fixture = null) }
+            runNetworkCatching { fetchTeamSchedulePayload(league = canonicalHintSlug, teamId = cleanTeamId, fixture = null) }
           }
           val upcomingDef = async {
-            runNetworkCatching { api.getTeamSchedule(league = canonicalHintSlug, teamId = cleanTeamId, fixture = true) }
+            runNetworkCatching { fetchTeamSchedulePayload(league = canonicalHintSlug, teamId = cleanTeamId, fixture = true) }
           }
           pastDef.await() to upcomingDef.await()
         }
@@ -935,7 +1761,7 @@ class FootballRepository(
         canonicalHintSlug != "all"
       ) {
         val hintUpcomingRes = runNetworkCatching {
-          api.getTeamSchedule(league = canonicalHintSlug, teamId = cleanTeamId, fixture = true)
+          fetchTeamSchedulePayload(league = canonicalHintSlug, teamId = cleanTeamId, fixture = true)
         }
         val extra = listOfNotNull(hintUpcomingRes.getOrNull())
         initialResponses + extra
@@ -949,23 +1775,20 @@ class FootballRepository(
       }
 
       val deduped = LinkedHashMap<String, MatchItem>()
-      responses.forEach { resp ->
+      responses.forEach { payload ->
         val fallbackSlug = canonicalHintSlug.takeIf { it.isNotBlank() && it != "all" } ?: "all"
-        resp.events.orEmpty().forEach { event ->
-          val parsed = parseScheduleEventToMatch(event = event, fallbackSlug = fallbackSlug)
-            ?: return@forEach
-          val existing = deduped[parsed.id]
-          if (existing == null ||
-            (existing.status == MatchStatus.UPCOMING && parsed.status != MatchStatus.UPCOMING) ||
-            (existing.homeTeam.score == null && parsed.homeTeam.score != null)
-          ) {
-            deduped[parsed.id] = parsed
-          }
+        payload.data.events.orEmpty().forEach { event ->
+          val parsed = parseScheduleEventToMatch(
+            event = event,
+            fallbackSlug = fallbackSlug,
+            fetchedAtMs = payload.fetchedAtMs,
+          ) ?: return@forEach
+          mergeMatchPreservingLeague(deduped, parsed)
         }
       }
 
       val allMatches = deduped.values.sortedBy { it.epochMillis }
-      allMatches.forEach { matchByIdCache[it.id] = it }
+      allMatches.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
 
       val competitions = allMatches
         .groupBy { LeagueCatalog.canonicalSlugOrSelf(it.leagueSlug).ifBlank { it.leagueSlug } }
@@ -983,7 +1806,7 @@ class FootballRepository(
             .thenByDescending { it.matchCount },
         )
 
-      val headerTeam = responses.firstNotNullOfOrNull { it.team }
+      val headerTeam = responses.firstNotNullOfOrNull { it.data.team }
       val resolvedRawName = headerTeam?.displayName
         ?: headerTeam?.name
         ?: teamName.ifBlank { teamArabicName }
@@ -997,7 +1820,7 @@ class FootballRepository(
           "https://a.espncdn.com/i/teamlogos/soccer/500/$it.png"
         }
       val seasonLabel = responses.firstNotNullOfOrNull {
-        it.season?.displayName?.takeIf { s -> s.isNotBlank() }
+        it.data.season?.displayName?.takeIf { s -> s.isNotBlank() }
       }
       val recordSummary = headerTeam?.recordSummary?.takeIf { it.isNotBlank() }
       val standingSummary = headerTeam?.standingSummary?.takeIf { it.isNotBlank() }
@@ -1013,20 +1836,22 @@ class FootballRepository(
         competitions = competitions,
         matches = allMatches,
       )
-      if (allMatches.isNotEmpty()) {
-        teamSeasonCache[cleanTeamId] = CachedTeamSeason(schedule, System.currentTimeMillis())
+        if (allMatches.isNotEmpty()) {
+          teamSeasonCache[cleanTeamId] = CachedTeamSeason(schedule, clock())
+        }
+        Result.success(schedule)
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        val cached = getCachedTeamSeason(cleanTeamId)
+        if (cached != null) Result.success(cached) else Result.failure(e)
       }
-      Result.success(schedule)
-    } catch (e: Exception) {
-      if (e is CancellationException) throw e
-      val cached = getCachedTeamSeason(teamId)
-      if (cached != null) Result.success(cached) else Result.failure(e)
     }
   }
 
   private fun parseScheduleEventToMatch(
     event: EspnTeamScheduleEventDto,
     fallbackSlug: String,
+    fetchedAtMs: Long = 0L,
   ): MatchItem? {
     val competition: EspnTeamScheduleCompetitionDto = event.competitions?.firstOrNull() ?: return null
     val eventId = event.id ?: competition.id ?: return null
@@ -1098,14 +1923,8 @@ class FootballRepository(
       ?: return null
 
     val statusType = competition.status?.type
-    val state = statusType?.state?.lowercase().orEmpty()
     val statusName = statusType?.name?.uppercase().orEmpty()
-    val status = when {
-      statusName.contains("POSTPONED") || statusName.contains("CANCELED") -> MatchStatus.POSTPONED
-      state == "in" -> MatchStatus.LIVE
-      state == "post" || statusType?.completed == true -> MatchStatus.FINISHED
-      else -> MatchStatus.UPCOMING
-    }
+    val status = resolveMatchStatus(statusType)
 
     val epochMillis = parseIsoMillis(eventDate)
     val kickoffFormatted = formatLocalTime(epochMillis)
@@ -1129,7 +1948,10 @@ class FootballRepository(
       ),
       abbreviation = homeComp.team?.abbreviation ?: "",
       logoUrl = resolveTeamLogo(homeComp.team),
-      score = if (status == MatchStatus.UPCOMING || status == MatchStatus.POSTPONED) {
+      score = if (status == MatchStatus.UPCOMING ||
+        status == MatchStatus.POSTPONED ||
+        status == MatchStatus.CANCELED
+      ) {
         null
       } else {
         homeComp.score?.intScore
@@ -1147,7 +1969,10 @@ class FootballRepository(
       ),
       abbreviation = awayComp.team?.abbreviation ?: "",
       logoUrl = resolveTeamLogo(awayComp.team),
-      score = if (status == MatchStatus.UPCOMING || status == MatchStatus.POSTPONED) {
+      score = if (status == MatchStatus.UPCOMING ||
+        status == MatchStatus.POSTPONED ||
+        status == MatchStatus.CANCELED
+      ) {
         null
       } else {
         awayComp.score?.intScore
@@ -1156,6 +1981,7 @@ class FootballRepository(
       record = awayComp.records?.firstOrNull()?.summary,
     )
 
+    val normalizedFetchedAtMs = fetchedAtMs.takeIf { it > 0L } ?: 0L
     return MatchItem(
       id = eventId,
       leagueSlug = leagueSlug,
@@ -1174,7 +2000,8 @@ class FootballRepository(
       awayTeam = awayTeam,
       keyEvents = emptyList(),
       liveClockSeconds = if (status == MatchStatus.LIVE) competition.status?.clock?.toInt()?.takeIf { it >= 0 } else null,
-      clockFetchedAtMs = if (status == MatchStatus.LIVE) System.currentTimeMillis() else 0L,
+      clockFetchedAtMs = if (status == MatchStatus.LIVE) normalizedFetchedAtMs else 0L,
+      fetchedAtMs = normalizedFetchedAtMs,
     )
   }
 
@@ -1190,18 +2017,20 @@ class FootballRepository(
       }
     }
 
-    try {
-      triggerLazyCompetitionLogoSyncIfNeeded()
+    runCoalesced(inFlightLeagueSeasons, effectiveSlug, forceRefresh = forceRefresh) {
+      try {
+        triggerLazyCompetitionLogoSyncIfNeeded()
       val baseAttempt = runNetworkCatching {
         withTimeoutOrNull(5_000L) {
-          api.getLeagueScoreboard(
+          fetchLeagueScoreboardPayload(
             league = effectiveSlug,
             dates = null,
             limit = 100,
           )
         } ?: throw java.net.SocketTimeoutException("League scoreboard timeout")
       }
-      val baseValue = baseAttempt.getOrNull()
+      val basePayload = baseAttempt.getOrNull()
+      val baseValue = basePayload?.data
       val baseLeague = baseValue?.leagues?.firstOrNull()
       val baseErr = baseAttempt.exceptionOrNull()
       val isBaseClientError = baseErr is HttpException && (baseErr.code() == 400 || baseErr.code() == 404)
@@ -1210,7 +2039,7 @@ class FootballRepository(
       )) {
         runNetworkCatching {
           withTimeoutOrNull(5_000L) {
-            api.getLeagueScoreboard(
+            fetchLeagueScoreboardPayload(
               league = effectiveSlug,
               dates = null,
               limit = null,
@@ -1221,10 +2050,10 @@ class FootballRepository(
         null
       }
 
-      val primaryResponse = baseValue ?: lightweightAttempt?.getOrNull()
-      val baseResponses = listOfNotNull(baseValue, lightweightAttempt?.getOrNull())
+      val primaryResponse = baseValue ?: lightweightAttempt?.getOrNull()?.data
+      val baseResponses = listOfNotNull(basePayload, lightweightAttempt?.getOrNull())
       val leagueDto = primaryResponse?.leagues?.firstOrNull()
-        ?: lightweightAttempt?.getOrNull()?.leagues?.firstOrNull()
+        ?: lightweightAttempt?.getOrNull()?.data?.leagues?.firstOrNull()
 
       pickBestLogo(leagueDto?.logos)?.let { rememberLearnedLeagueLogo(effectiveSlug, it) }
 
@@ -1251,11 +2080,17 @@ class FootballRepository(
       val prelimSeasonLabel = formatArabicSeasonLabel(rawSeasonLabel, effectiveSlug)
 
       val baseParsedMatches = baseResponses
-        .flatMap { resp -> parseScoreboard(resp, fallbackSlug = effectiveSlug) }
+        .flatMap { payload ->
+          parseScoreboard(
+            response = payload.data,
+            fallbackSlug = effectiveSlug,
+            fetchedAtMs = payload.fetchedAtMs,
+          )
+        }
         .distinctBy { it.id }
         .sortedBy { it.epochMillis }
       if (baseParsedMatches.isNotEmpty() && onPreliminarySchedule != null) {
-        baseParsedMatches.forEach { matchByIdCache[it.id] = it }
+        baseParsedMatches.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
         onPreliminarySchedule(
           LeagueSeasonSchedule(
             leagueSlug = effectiveSlug,
@@ -1305,18 +2140,26 @@ class FootballRepository(
       val rangeResults = rangePairs.map { it.second }
 
       val deduped = LinkedHashMap<String, MatchItem>()
-      baseResponses.forEach { resp ->
-        parseScoreboard(resp, fallbackSlug = effectiveSlug).forEach { match ->
-          deduped[match.id] = match
+      baseResponses.forEach { payload ->
+        parseScoreboard(
+          response = payload.data,
+          fallbackSlug = effectiveSlug,
+          fetchedAtMs = payload.fetchedAtMs,
+        ).forEach { match ->
+          mergeMatchPreservingLeague(deduped, match)
         }
       }
       var rangeMatchCount = 0
       rangeResults.forEach { res ->
-        res.getOrNull()?.let { resp ->
-          val parsed = parseScoreboard(resp, fallbackSlug = effectiveSlug)
+        res.getOrNull()?.let { payload ->
+          val parsed = parseScoreboard(
+            response = payload.data,
+            fallbackSlug = effectiveSlug,
+            fetchedAtMs = payload.fetchedAtMs,
+          )
           rangeMatchCount += parsed.size
           parsed.forEach { match ->
-            deduped[match.id] = match
+            mergeMatchPreservingLeague(deduped, match)
           }
         }
       }
@@ -1326,7 +2169,7 @@ class FootballRepository(
       val rangeFallbackResults = if (rangeMatchCount == 0 && monthKeys.isNotEmpty()) {
         val pendingRangeKeys = rangePairs
           .filter { (_, res, alreadyTriedRange) ->
-            !alreadyTriedRange && res.getOrNull()?.events.isNullOrEmpty()
+            !alreadyTriedRange && res.getOrNull()?.data?.events.isNullOrEmpty()
           }
           .map { it.first }
         if (pendingRangeKeys.isNotEmpty()) {
@@ -1346,11 +2189,15 @@ class FootballRepository(
         emptyList()
       }
       rangeFallbackResults.forEach { res ->
-        res.getOrNull()?.let { resp ->
-          val parsed = parseScoreboard(resp, fallbackSlug = effectiveSlug)
+        res.getOrNull()?.let { payload ->
+          val parsed = parseScoreboard(
+            response = payload.data,
+            fallbackSlug = effectiveSlug,
+            fetchedAtMs = payload.fetchedAtMs,
+          )
           rangeMatchCount += parsed.size
           parsed.forEach { match ->
-            deduped[match.id] = match
+            mergeMatchPreservingLeague(deduped, match)
           }
         }
       }
@@ -1362,7 +2209,7 @@ class FootballRepository(
       val needsFollowUpPasses = deduped.isEmpty() || rangeMatchCount == 0 || !hasUpcomingMatches
       if (needsFollowUpPasses && onPreliminarySchedule != null && deduped.size > baseParsedMatches.size) {
         val prelimSeasonMatches = deduped.values.sortedBy { it.epochMillis }
-        prelimSeasonMatches.forEach { matchByIdCache[it.id] = it }
+        prelimSeasonMatches.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
         onPreliminarySchedule(
           LeagueSeasonSchedule(
             leagueSlug = effectiveSlug,
@@ -1394,7 +2241,7 @@ class FootballRepository(
                 monthSemaphore.withPermit {
                   runNetworkCatching {
                     withTimeoutOrNull(5_000L) {
-                      api.getLeagueScoreboard(
+                      fetchLeagueScoreboardPayload(
                         league = effectiveSlug,
                         dates = dayKey,
                         limit = null,
@@ -1412,9 +2259,13 @@ class FootballRepository(
         emptyList()
       }
       dayResults.forEach { res ->
-        res.getOrNull()?.let { resp ->
-          parseScoreboard(resp, fallbackSlug = effectiveSlug).forEach { match ->
-            deduped[match.id] = match
+        res.getOrNull()?.let { payload ->
+          parseScoreboard(
+            response = payload.data,
+            fallbackSlug = effectiveSlug,
+            fetchedAtMs = payload.fetchedAtMs,
+          ).forEach { match ->
+            mergeMatchPreservingLeague(deduped, match)
           }
         }
       }
@@ -1444,9 +2295,13 @@ class FootballRepository(
             }.awaitAll()
           }
           extraResults.forEach { res ->
-            res.getOrNull()?.let { resp ->
-              parseScoreboard(resp, fallbackSlug = effectiveSlug).forEach { match ->
-                deduped[match.id] = match
+            res.getOrNull()?.let { payload ->
+              parseScoreboard(
+                response = payload.data,
+                fallbackSlug = effectiveSlug,
+                fetchedAtMs = payload.fetchedAtMs,
+              ).forEach { match ->
+                mergeMatchPreservingLeague(deduped, match)
               }
             }
           }
@@ -1464,7 +2319,7 @@ class FootballRepository(
               monthSemaphore.withPermit {
                 runNetworkCatching {
                   withTimeoutOrNull(5_000L) {
-                    api.getLeagueScoreboard(
+                    fetchLeagueScoreboardPayload(
                       league = effectiveSlug,
                       dates = rangeStr,
                       limit = 200,
@@ -1476,9 +2331,13 @@ class FootballRepository(
           }.awaitAll()
         }
         windowResults.forEach { res ->
-          res.getOrNull()?.let { resp ->
-            parseScoreboard(resp, fallbackSlug = effectiveSlug).forEach { match ->
-              deduped[match.id] = match
+          res.getOrNull()?.let { payload ->
+            parseScoreboard(
+              response = payload.data,
+              fallbackSlug = effectiveSlug,
+              fetchedAtMs = payload.fetchedAtMs,
+            ).forEach { match ->
+              mergeMatchPreservingLeague(deduped, match)
             }
           }
         }
@@ -1526,7 +2385,7 @@ class FootballRepository(
         }
         .sortedBy { it.epochMillis }
 
-      filteredMatches.forEach { matchByIdCache[it.id] = it }
+      filteredMatches.forEach { mergeMatchIntoConcurrentMap(matchByIdCache, it) }
 
       val resolvedName = LeagueCatalog.arabicLeagueName(
         effectiveSlug,
@@ -1543,14 +2402,15 @@ class FootballRepository(
         seasonDisplayName = prelimSeasonLabel,
         matches = filteredMatches,
       )
-      if (filteredMatches.isNotEmpty()) {
-        leagueSeasonCache[effectiveSlug] = CachedLeagueSeason(schedule, System.currentTimeMillis())
+        if (filteredMatches.isNotEmpty()) {
+          leagueSeasonCache[effectiveSlug] = CachedLeagueSeason(schedule, clock())
+        }
+        Result.success(schedule)
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        val cached = getCachedLeagueSeason(effectiveSlug)
+        if (cached != null) Result.success(cached) else Result.failure(e)
       }
-      Result.success(schedule)
-    } catch (e: Exception) {
-      if (e is CancellationException) throw e
-      val cached = getCachedLeagueSeason(effectiveSlug)
-      if (cached != null) Result.success(cached) else Result.failure(e)
     }
   }
 
@@ -1558,48 +2418,56 @@ class FootballRepository(
     leagueSlug: String,
     datesParam: String,
     forceRefresh: Boolean = false,
-  ): Result<EspnScoreboardResponse> {
+  ): Result<FetchedPayload<EspnScoreboardResponse>> {
     val cacheKey = "$leagueSlug|m:$datesParam"
-    val now = System.currentTimeMillis()
+    val now = clock()
     if (!forceRefresh) {
       rawScoreboardCache[cacheKey]?.let { cached ->
         if ((now - cached.cachedAtMs) in 0L until 60_000L) {
-          return Result.success(cached.response)
+          return Result.success(
+            FetchedPayload(
+              data = cached.response,
+              fetchedAtMs = cached.dataFetchedAtMs,
+              source = FetchSource.REPO_CACHE,
+            ),
+          )
         }
       }
     }
-    val firstTry = runNetworkCatching {
-      withTimeoutOrNull(5_000L) {
-        api.getLeagueScoreboard(
-          league = leagueSlug,
-          dates = datesParam,
-          limit = 200,
-        )
-      } ?: throw java.net.SocketTimeoutException("Month timeout")
-    }
-    if (firstTry.isSuccess) {
-      firstTry.getOrNull()?.let { response ->
-        rawScoreboardCache[cacheKey] = CachedRawScoreboard(response, System.currentTimeMillis())
+    return runCoalesced(inFlightScoreboards, cacheKey, forceRefresh = forceRefresh) {
+      val firstTry = runNetworkCatching {
+        withTimeoutOrNull(5_000L) {
+          fetchLeagueScoreboardPayload(
+            league = leagueSlug,
+            dates = datesParam,
+            limit = 200,
+          )
+        } ?: throw java.net.SocketTimeoutException("Month timeout")
       }
-      return firstTry
+      if (firstTry.isSuccess) {
+        firstTry.getOrNull()?.let { payload ->
+          updateRawScoreboardCacheIfFresher(cacheKey, payload)
+        }
+        return@runCoalesced firstTry
+      }
+      val firstErr = firstTry.exceptionOrNull()
+      if (firstErr is HttpException && (firstErr.code() == 400 || firstErr.code() == 404)) {
+        return@runCoalesced firstTry
+      }
+      val secondTry = runNetworkCatching {
+        withTimeoutOrNull(5_000L) {
+          fetchLeagueScoreboardPayload(
+            league = leagueSlug,
+            dates = datesParam,
+            limit = null,
+          )
+        } ?: throw java.net.SocketTimeoutException("Month retry timeout")
+      }
+      secondTry.getOrNull()?.let { payload ->
+        updateRawScoreboardCacheIfFresher(cacheKey, payload)
+      }
+      secondTry
     }
-    val firstErr = firstTry.exceptionOrNull()
-    if (firstErr is HttpException && (firstErr.code() == 400 || firstErr.code() == 404)) {
-      return firstTry
-    }
-    val secondTry = runNetworkCatching {
-      withTimeoutOrNull(5_000L) {
-        api.getLeagueScoreboard(
-          league = leagueSlug,
-          dates = datesParam,
-          limit = null,
-        )
-      } ?: throw java.net.SocketTimeoutException("Month retry timeout")
-    }
-    secondTry.getOrNull()?.let { response ->
-      rawScoreboardCache[cacheKey] = CachedRawScoreboard(response, System.currentTimeMillis())
-    }
-    return secondTry
   }
 
   private fun monthKeyToDateRange(monthKey: String): String {
@@ -1651,7 +2519,7 @@ class FootballRepository(
     futureOnly: Boolean = false,
   ): List<String> {
     if (calendarEntries.isEmpty()) return emptyList()
-    val now = System.currentTimeMillis()
+    val now = clock()
     val startOfTodayMs = now - 12L * 3_600_000L
     val parsed = calendarEntries
       .mapNotNull { entry ->
@@ -1699,7 +2567,7 @@ class FootballRepository(
       months += "${m.groupValues[1]}${m.groupValues[2]}"
     }
     if (seasonStartMillis > 0L) {
-      val now = System.currentTimeMillis()
+      val now = clock()
       val effectiveEnd = if (seasonEndMillis > seasonStartMillis) {
         seasonEndMillis
       } else {
@@ -1757,23 +2625,25 @@ class FootballRepository(
       val cachedEntry = matchDetailCache[eventId]
       if (cachedEntry != null) {
         val ttl = recommendedDetailTtlMs(cachedEntry.data)
-        val age = System.currentTimeMillis() - cachedEntry.cachedAtMs
-        if (age in 0L until ttl) {
+        if (isMatchDetailFresh(eventId, ttlMs = ttl)) {
           return@withContext Result.success(cachedEntry.data)
         }
       }
     }
-    try {
-      val cachedBaseMatch = matchByIdCache[eventId]
-      val candidateInputSlug = LeagueCatalog.canonicalSlugOrSelf(leagueSlug)
-      val effectiveSlug = when {
-        candidateInputSlug.isNotBlank() && !LeagueCatalog.isStageSlug(candidateInputSlug) -> candidateInputSlug
-        cachedBaseMatch?.leagueSlug?.let { !LeagueCatalog.isStageSlug(it) && it.isNotBlank() } == true ->
-          cachedBaseMatch.leagueSlug
-        else -> "all"
-      }
-      val (summary, preFetched365Game) = coroutineScope {
-        val summaryDeferred = async { api.getMatchSummary(league = effectiveSlug, eventId = eventId) }
+    runCoalesced(inFlightMatchDetails, eventId, forceRefresh = forceRefresh) {
+      try {
+        val cachedBaseMatch = matchByIdCache[eventId]
+        val candidateInputSlug = LeagueCatalog.canonicalSlugOrSelf(leagueSlug)
+        val effectiveSlug = when {
+          candidateInputSlug.isNotBlank() && !LeagueCatalog.isStageSlug(candidateInputSlug) -> candidateInputSlug
+          cachedBaseMatch?.leagueSlug?.let { !LeagueCatalog.isStageSlug(it) && it.isNotBlank() } == true ->
+            cachedBaseMatch.leagueSlug
+          else -> "all"
+        }
+      val (summaryPayload, preFetched365Game) = coroutineScope {
+        val summaryDeferred = async {
+          fetchMatchSummaryPayload(league = effectiveSlug, eventId = eventId)
+        }
         val s365Deferred = if (cachedBaseMatch != null && scores365Api != null) {
           async { fetchScores365MatchDetailSafe(cachedBaseMatch) }
         } else {
@@ -1781,6 +2651,7 @@ class FootballRepository(
         }
         summaryDeferred.await() to s365Deferred?.await()
       }
+      val summary = summaryPayload.data
 
       val headerCompetition = summary.header?.competitions?.firstOrNull()
       val headerLeague = summary.header?.league
@@ -1812,10 +2683,11 @@ class FootballRepository(
           leagueName = resolvedName,
           leagueLogoUrl = resolvedLogo,
           leagueLookupName = lookupLeagueName,
+          fetchedAtMs = summaryPayload.fetchedAtMs,
         ) ?: cachedBaseMatch
       } else {
         cachedBaseMatch
-      } ?: return@withContext Result.failure(IllegalStateException("Match not found"))
+      } ?: return@runCoalesced Result.failure(IllegalStateException("Match not found"))
 
       val s365Game = preFetched365Game
         ?: if (scores365Api != null &&
@@ -1860,7 +2732,8 @@ class FootballRepository(
         ?.form?.takeIf { it.isNotBlank() }
         ?: awayRecent.joinToString("") { it.resultCode }.takeIf { it.isNotBlank() }
 
-      val preserveLiveClockSeed = updatedMatch.status == MatchStatus.LIVE &&
+      val preserveLiveClockSeed = updatedMatch.fetchedAtMs > 0L &&
+        updatedMatch.status == MatchStatus.LIVE &&
         cachedBaseMatch?.status == MatchStatus.LIVE &&
         cachedBaseMatch.minuteDisplay == updatedMatch.minuteDisplay &&
         cachedBaseMatch.clockFetchedAtMs > 0L
@@ -1872,7 +2745,52 @@ class FootballRepository(
         liveClockSeconds = if (preserveLiveClockSeed) cachedBaseMatch.liveClockSeconds else updatedMatch.liveClockSeconds,
         clockFetchedAtMs = if (preserveLiveClockSeed) cachedBaseMatch.clockFetchedAtMs else updatedMatch.clockFetchedAtMs,
       )
-      matchByIdCache[eventId] = enrichedMatch
+      var matchForDetail = enrichedMatch
+      matchByIdCache.compute(eventId) { _, existing ->
+        if (existing == null) {
+          enrichedMatch
+        } else {
+          val existingTs = effectiveFetchedAtMs(existing)
+          val incomingTs = effectiveFetchedAtMs(enrichedMatch)
+          when {
+            existingTs > 0L && incomingTs <= 0L -> {
+              val existingSpecific = !isGenericLeagueSlug(existing.leagueSlug)
+              val incomingSpecific = !isGenericLeagueSlug(enrichedMatch.leagueSlug)
+              matchForDetail = enrichedMatch.copy(
+                leagueSlug = if (existingSpecific && !incomingSpecific) existing.leagueSlug else enrichedMatch.leagueSlug,
+                leagueName = if (existingSpecific && !incomingSpecific) existing.leagueName else enrichedMatch.leagueName,
+                leagueArabicName = if (existingSpecific && !incomingSpecific) existing.leagueArabicName else enrichedMatch.leagueArabicName,
+                leagueLogoUrl = enrichedMatch.leagueLogoUrl?.takeIf { it.isNotBlank() } ?: existing.leagueLogoUrl,
+                fetchedAtMs = 0L,
+                clockFetchedAtMs = 0L,
+              )
+              existing
+            }
+            existingTs > 0L || incomingTs > 0L -> {
+              val merged = mergeMatchItem(existing = existing, incoming = enrichedMatch)
+              matchForDetail = merged
+              merged
+            }
+            else -> {
+              val existingSpecific = !isGenericLeagueSlug(existing.leagueSlug)
+              val incomingSpecific = !isGenericLeagueSlug(enrichedMatch.leagueSlug)
+              val updated = if (existingSpecific && !incomingSpecific) {
+                enrichedMatch.copy(
+                  leagueSlug = existing.leagueSlug,
+                  leagueName = existing.leagueName,
+                  leagueArabicName = existing.leagueArabicName,
+                  leagueLogoUrl = existing.leagueLogoUrl?.takeIf { it.isNotBlank() } ?: enrichedMatch.leagueLogoUrl,
+                )
+              } else {
+                enrichedMatch
+              }
+              matchForDetail = updated
+              updated
+            }
+          }
+        }
+      }
+      val mergedMatch = matchForDetail
 
       val s365RootById = s365Game?.members.orEmpty()
         .mapNotNull { m -> m.id?.let { it to m } }
@@ -1899,18 +2817,20 @@ class FootballRepository(
         s365Absents = parseScores365AbsentPlayers(s365AwayComp, s365RootById),
       )
 
-      val homeEspnLineup = parseRosterPlayers(homeRoster)
-      val awayEspnLineup = parseRosterPlayers(awayRoster)
+      val homeLineupSources = parseRosterPlayerSources(homeRoster)
+      val awayLineupSources = parseRosterPlayerSources(awayRoster)
 
-      val homeLineup = enrichLineupWith365Scores(
-        espnLineup = homeEspnLineup,
+      val homeLineup = enrichLineupSourcesWith365Scores(
+        espnSources = homeLineupSources,
         s365Comp = s365HomeComp,
         s365RootById = s365RootById,
+        expectedEspnTeamId = homeId,
       )
-      val awayLineup = enrichLineupWith365Scores(
-        espnLineup = awayEspnLineup,
+      val awayLineup = enrichLineupSourcesWith365Scores(
+        espnSources = awayLineupSources,
         s365Comp = s365AwayComp,
         s365RootById = s365RootById,
+        expectedEspnTeamId = awayId,
       )
 
       val lineupStatus = resolveLineupStatus(
@@ -1925,7 +2845,7 @@ class FootballRepository(
       )
 
       val detailData = MatchDetailData(
-        match = enrichedMatch,
+        match = mergedMatch,
         stats = stats,
         events = events,
         homeLineup = homeLineup,
@@ -1945,35 +2865,42 @@ class FootballRepository(
         awayAbsent = awayAbsent,
         lineupStatus = lineupStatus,
       )
-      matchDetailCache[eventId] = CachedMatchDetail(
-        data = detailData,
-        cachedAtMs = System.currentTimeMillis(),
-      )
-      Result.success(detailData)
-    } catch (e: Exception) {
-      if (e is CancellationException) throw e
-      if (forceRefresh) {
-        return@withContext Result.failure(e)
-      }
-      val cachedDetail = getCachedMatchDetail(eventId)
-      if (cachedDetail != null) {
-        return@withContext Result.success(cachedDetail)
-      }
-      val fallback = matchByIdCache[eventId]
-      if (fallback != null) {
-        Result.success(
-          MatchDetailData(
-            match = fallback,
-            stats = emptyList(),
-            events = fallback.keyEvents,
-            homeLineup = emptyList(),
-            awayLineup = emptyList(),
-            formationHome = null,
-            formationAway = null,
-            attendance = null,
-          ),
-        )
-      } else {
+        val detailWriteNow = clock()
+        var returnUnknownWithoutCaching = false
+        val persistedDetail = matchDetailCache.compute(eventId) { _, existing ->
+          returnUnknownWithoutCaching = false
+          if (existing == null) {
+            CachedMatchDetail(data = detailData, cachedAtMs = detailWriteNow)
+          } else {
+            val existingTs = effectiveFetchedAtMs(existing.data.match)
+            val incomingTs = effectiveFetchedAtMs(detailData.match)
+            when {
+              existingTs > 0L && incomingTs <= 0L -> {
+                returnUnknownWithoutCaching = true
+                existing
+              }
+              resolveMatchFreshness(existing.data.match, detailData.match) == FreshnessDecision.EXISTING_FRESHER -> {
+                existing
+              }
+              else -> {
+                CachedMatchDetail(
+                  data = detailData,
+                  cachedAtMs = maxOf(existing.cachedAtMs, detailWriteNow),
+                )
+              }
+            }
+          }
+        }!!.data
+        Result.success(if (returnUnknownWithoutCaching) detailData else persistedDetail)
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        if (forceRefresh) {
+          return@runCoalesced Result.failure(e)
+        }
+        val cachedDetail = getCachedMatchDetail(eventId)
+        if (cachedDetail != null) {
+          return@runCoalesced Result.success(cachedDetail)
+        }
         Result.failure(e)
       }
     }
@@ -1982,6 +2909,7 @@ class FootballRepository(
   private fun parseScoreboard(
     response: EspnScoreboardResponse,
     fallbackSlug: String,
+    fetchedAtMs: Long = 0L,
   ): List<MatchItem> {
     val leaguesList = response.leagues.orEmpty()
     val validLeaguesList = leaguesList.filter { !isGenericAllLeagueDto(it) }
@@ -2066,6 +2994,7 @@ class FootballRepository(
         leagueName = leagueName,
         leagueLogoUrl = leagueLogo,
         leagueLookupName = leagueLookupName,
+        fetchedAtMs = fetchedAtMs,
       )
     }
   }
@@ -2078,6 +3007,7 @@ class FootballRepository(
     leagueName: String,
     leagueLogoUrl: String?,
     leagueLookupName: String = leagueName,
+    fetchedAtMs: Long = 0L,
   ): MatchItem? {
     val competitors = competition.competitors.orEmpty()
     val homeComp = competitors.firstOrNull { it.homeAway.equals("home", ignoreCase = true) }
@@ -2088,14 +3018,8 @@ class FootballRepository(
       ?: return null
 
     val statusType = competition.status?.type
-    val state = statusType?.state?.lowercase().orEmpty()
     val statusName = statusType?.name?.uppercase().orEmpty()
-    val status = when {
-      statusName.contains("POSTPONED") || statusName.contains("CANCELED") -> MatchStatus.POSTPONED
-      state == "in" -> MatchStatus.LIVE
-      state == "post" || statusType?.completed == true -> MatchStatus.FINISHED
-      else -> MatchStatus.UPCOMING
-    }
+    val status = resolveMatchStatus(statusType)
 
     val epochMillis = parseIsoMillis(eventDate)
     val kickoffFormatted = formatLocalTime(epochMillis)
@@ -2119,7 +3043,10 @@ class FootballRepository(
       ),
       abbreviation = homeComp.team?.abbreviation ?: "",
       logoUrl = resolveTeamLogo(homeComp.team),
-      score = if (status == MatchStatus.UPCOMING || status == MatchStatus.POSTPONED) {
+      score = if (status == MatchStatus.UPCOMING ||
+        status == MatchStatus.POSTPONED ||
+        status == MatchStatus.CANCELED
+      ) {
         null
       } else {
         homeComp.score?.trim()?.let { it.toIntOrNull() ?: it.toDoubleOrNull()?.toInt() }
@@ -2137,7 +3064,10 @@ class FootballRepository(
       ),
       abbreviation = awayComp.team?.abbreviation ?: "",
       logoUrl = resolveTeamLogo(awayComp.team),
-      score = if (status == MatchStatus.UPCOMING || status == MatchStatus.POSTPONED) {
+      score = if (status == MatchStatus.UPCOMING ||
+        status == MatchStatus.POSTPONED ||
+        status == MatchStatus.CANCELED
+      ) {
         null
       } else {
         awayComp.score?.trim()?.let { it.toIntOrNull() ?: it.toDoubleOrNull()?.toInt() }
@@ -2148,6 +3078,7 @@ class FootballRepository(
 
     val keyEvents = parseDetails(competition.details, homeId)
 
+    val normalizedFetchedAtMs = fetchedAtMs.takeIf { it > 0L } ?: 0L
     return MatchItem(
       id = eventId,
       leagueSlug = leagueSlug,
@@ -2166,7 +3097,8 @@ class FootballRepository(
       awayTeam = awayTeam,
       keyEvents = keyEvents,
       liveClockSeconds = if (status == MatchStatus.LIVE) competition.status?.clock?.toInt()?.takeIf { it >= 0 } else null,
-      clockFetchedAtMs = if (status == MatchStatus.LIVE) System.currentTimeMillis() else 0L,
+      clockFetchedAtMs = if (status == MatchStatus.LIVE) normalizedFetchedAtMs else 0L,
+      fetchedAtMs = normalizedFetchedAtMs,
     )
   }
 
@@ -2188,12 +3120,92 @@ class FootballRepository(
         else -> "مباشر"
       }
       MatchStatus.FINISHED -> when {
-        statusName.contains("PENALTIES") || shortDetail?.contains("PK", true) == true -> "ركلات الترجيح"
+        statusName.contains("PEN") ||
+          shortDetail.equals("PK", true) ||
+          shortDetail.equals("PEN", true) ||
+          shortDetail.equals("AP", true) ||
+          shortDetail?.contains("PEN", true) == true ||
+          shortDetail?.contains("PK", true) == true -> "ركلات الترجيح"
         statusName.contains("AET") || shortDetail?.contains("AET", true) == true -> "بعد الإضافي"
         else -> "انتهت"
       }
       MatchStatus.POSTPONED -> "مؤجلة"
+      MatchStatus.CANCELED -> "ملغاة"
+      MatchStatus.ABANDONED -> "توقفت نهائياً"
+      MatchStatus.SUSPENDED -> "متوقفة"
+      MatchStatus.UNKNOWN -> "غير محددة"
       MatchStatus.UPCOMING -> kickoffTime
+    }
+  }
+
+  internal fun resolveMatchStatus(statusType: EspnStatusTypeDto?): MatchStatus {
+    val state = statusType?.state?.trim()?.lowercase(Locale.US).orEmpty()
+    val statusName = statusType?.name?.trim()?.uppercase(Locale.US).orEmpty()
+    val shortDetail = statusType?.shortDetail?.trim()?.uppercase(Locale.US).orEmpty()
+    val detail = statusType?.detail?.trim()?.uppercase(Locale.US).orEmpty()
+
+    val isExplicitAbandonedName = statusName == "STATUS_ABANDONED" || statusName.contains("ABANDON")
+    val isExplicitCanceledName = statusName == "STATUS_CANCELED" ||
+      statusName == "STATUS_CANCELLED" ||
+      statusName.contains("CANCEL")
+    val isExplicitPostponedName = statusName == "STATUS_POSTPONED" || statusName.contains("POSTPON")
+    val isExplicitSuspendedName = statusName == "STATUS_SUSPENDED" ||
+      statusName == "STATUS_INTERRUPTED" ||
+      statusName.contains("SUSPEND") ||
+      statusName.contains("INTERRUPT")
+
+    val finishedShortDetails = setOf(
+      "FT",
+      "AET",
+      "AP",
+      "PEN",
+      "FT-PENS",
+      "FT_PENS",
+      "FINAL",
+      "FINAL/OT",
+      "FINAL/PEN",
+      "FINAL/AP",
+      "FINAL/AET",
+    )
+    val isExactFinishedName = statusName == "STATUS_FULL_TIME" ||
+      statusName == "STATUS_FINAL" ||
+      statusName == "STATUS_FINAL_AET" ||
+      statusName == "STATUS_FINAL_PEN" ||
+      statusName == "STATUS_FINAL_OT" ||
+      statusName == "STATUS_END_OF_REGULATION" ||
+      (statusName.startsWith("STATUS_FINAL") && !statusName.contains("SEMI") && !statusName.contains("QUARTER"))
+    val isExactFinishedDetail = detail == "FINAL" ||
+      detail == "FULL TIME" ||
+      detail == "FULL-TIME" ||
+      detail == "FINAL - PENALTIES" ||
+      detail == "FINAL/PENALTIES" ||
+      detail == "FINAL - AFTER PENALTIES" ||
+      detail == "AFTER PENALTIES" ||
+      detail == "FINAL/AET" ||
+      detail == "FINAL - AET"
+
+    return when {
+      isExplicitAbandonedName -> MatchStatus.ABANDONED
+      isExplicitCanceledName -> MatchStatus.CANCELED
+      isExplicitPostponedName -> MatchStatus.POSTPONED
+      isExplicitSuspendedName -> MatchStatus.SUSPENDED
+      state != "in" && state != "post" &&
+        (shortDetail.contains("ABANDON") || detail.contains("ABANDON")) -> MatchStatus.ABANDONED
+      state != "in" && state != "post" &&
+        (shortDetail.contains("CANCEL") || detail.contains("CANCEL")) -> MatchStatus.CANCELED
+      state != "in" && state != "post" &&
+        (shortDetail.contains("POSTPON") || detail.contains("POSTPON")) -> MatchStatus.POSTPONED
+      state != "in" && state != "post" &&
+        (shortDetail.contains("SUSPEND") || shortDetail.contains("INTERRUPT") ||
+          detail.contains("SUSPEND") || detail.contains("INTERRUPT")) -> MatchStatus.SUSPENDED
+      state == "in" -> MatchStatus.LIVE
+      state == "post" ||
+        statusType?.completed == true ||
+        isExactFinishedName ||
+        shortDetail in finishedShortDetails ||
+        isExactFinishedDetail -> MatchStatus.FINISHED
+      state == "pre" -> MatchStatus.UPCOMING
+      else -> MatchStatus.UNKNOWN
     }
   }
 
@@ -2204,7 +3216,8 @@ class FootballRepository(
       lower == "ft" || lower.contains("full") -> "انتهت"
       lower.contains("delay") -> "متأخرة"
       lower.contains("suspend") -> "متوقفة"
-      lower.contains("abandon") || lower.contains("cancel") -> "ملغاة"
+      lower.contains("abandon") -> "توقفت نهائياً"
+      lower.contains("cancel") -> "ملغاة"
       lower.contains("postpon") -> "مؤجلة"
       lower.any { it.isDigit() } -> raw
       else -> "مباشر"
@@ -2582,25 +3595,42 @@ class FootballRepository(
       .distinct()
   }
 
-  private fun parseRosterPlayers(rosterDto: EspnRosterDto?): List<MatchLineupPlayer> {
-    return rosterDto?.roster.orEmpty().mapNotNull { entry ->
+  internal data class EspnLineupSource(
+    val player: MatchLineupPlayer,
+    val rawName: String,
+    val athleteId: String? = null,
+    val teamId: String? = null,
+  )
+
+  private fun parseRosterPlayerSources(rosterDto: EspnRosterDto?): List<EspnLineupSource> {
+    val teamId = rosterDto?.team?.id?.trim()?.takeIf { it.isNotEmpty() }
+    return rosterDto?.roster.orEmpty().mapNotNull { entry: EspnRosterEntryDto ->
       if (entry.active == false || entry.didNotPlay == true) return@mapNotNull null
       val name = entry.athlete?.displayName?.takeIf { it.isNotBlank() }
         ?: entry.athlete?.shortName?.takeIf { it.isNotBlank() }
         ?: return@mapNotNull null
       val posAbbr = entry.position?.abbreviation?.trim().orEmpty()
       val posName = (entry.position?.displayName ?: entry.position?.name)?.trim().orEmpty()
-      MatchLineupPlayer(
-        name = ArabicFootballTranslator.translatePersonName(name),
-        jersey = entry.jersey?.takeIf { it.isNotBlank() } ?: "-",
-        position = if (posAbbr.isNotEmpty()) posAbbr else posName,
-        isStarter = entry.starter == true,
-        formationPlace = entry.formationPlace?.trim()?.toIntOrNull() ?: 0,
-        positionName = posName,
-        subbedIn = entry.subbedIn == true,
-        subbedOut = entry.subbedOut == true,
+      EspnLineupSource(
+        player = MatchLineupPlayer(
+          name = ArabicFootballTranslator.translatePersonName(name),
+          jersey = entry.jersey?.takeIf { it.isNotBlank() } ?: "-",
+          position = if (posAbbr.isNotEmpty()) posAbbr else posName,
+          isStarter = entry.starter == true,
+          formationPlace = entry.formationPlace?.trim()?.toIntOrNull() ?: 0,
+          positionName = posName,
+          subbedIn = entry.subbedIn == true,
+          subbedOut = entry.subbedOut == true,
+        ),
+        rawName = name,
+        athleteId = entry.athlete?.id?.trim()?.takeIf { it.isNotEmpty() },
+        teamId = teamId,
       )
     }
+  }
+
+  private fun parseRosterPlayers(rosterDto: EspnRosterDto?): List<MatchLineupPlayer> {
+    return parseRosterPlayerSources(rosterDto).map { it.player }
   }
 
   private fun parseAbsentPlayers(
@@ -2781,9 +3811,20 @@ class FootballRepository(
 
   private fun triggerLazyCompetitionLogoSyncIfNeeded() {
     val api365 = scores365Api ?: return
-    if (!s365CompetitionSyncAttempted.compareAndSet(false, true)) return
+    if (s365CompetitionSynced.get()) return
+    val now = clock()
+    if (!s365CompetitionSyncAttempted.compareAndSet(false, true)) {
+      val prevAttempt = lastS365SyncAttemptMs.get()
+      if ((now - prevAttempt) in 0L until 60_000L) return
+    }
+    if (!s365SyncInFlight.compareAndSet(false, true)) return
+    lastS365SyncAttemptMs.set(now)
     backgroundSyncScope.launch {
-      syncScores365CompetitionLogos(api365)
+      try {
+        syncScores365CompetitionLogos(api365)
+      } finally {
+        s365SyncInFlight.set(false)
+      }
     }
   }
 
@@ -2798,10 +3839,11 @@ class FootballRepository(
           s365CompetitionSynced.set(true)
           return@withTimeoutOrNull
         }
-        val todayStr = SCORES365_DATE_FORMAT.get()!!.format(System.currentTimeMillis())
+        val now = clock()
+        val todayStr = SCORES365_DATE_FORMAT.get()!!.format(now)
         val allResp = api365.getGamesForDate(startDate = todayStr, endDate = todayStr)
         allResp.games?.takeIf { it.isNotEmpty() }?.let { games ->
-          scores365DayCache[todayStr] = CachedScores365Day(games, System.currentTimeMillis())
+          scores365DayCache[todayStr] = CachedScores365Day(games, now)
         }
         val fallbackComps = allResp.competitions.orEmpty()
         if (fallbackComps.isNotEmpty()) {
@@ -2824,32 +3866,40 @@ class FootballRepository(
     }
   }
 
-  private suspend fun fetchScores365GamesForDay(
+  internal suspend fun fetchScores365GamesForDay(
     api365: Scores365Api,
     dayStr: String,
     now: Long,
   ): List<Scores365GameSummaryDto> {
     val cached = scores365DayCache[dayStr]
-    if (cached != null && (now - cached.cachedAtMs) < 300_000L) {
+    if (cached != null && (now - cached.cachedAtMs) in 0L until 300_000L) {
       return cached.games
     }
-    val response = api365.getGamesForDate(startDate = dayStr, endDate = dayStr)
-    registerScores365Competitions(response.competitions)
-    val fetched = response.games.orEmpty()
-    if (fetched.isNotEmpty()) {
-      scores365DayCache[dayStr] = CachedScores365Day(fetched, now)
-    }
-    return fetched
+    return runCoalesced(inFlightScores365Days, dayStr, forceRefresh = false) {
+      try {
+        val response = api365.getGamesForDate(startDate = dayStr, endDate = dayStr)
+        registerScores365Competitions(response.competitions)
+        val fetched = response.games.orEmpty()
+        if (fetched.isNotEmpty()) {
+          scores365DayCache[dayStr] = CachedScores365Day(fetched, now)
+        }
+        Result.success(fetched)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Result.failure(e)
+      }
+    }.getOrThrow()
   }
 
   private suspend fun findScores365GameId(
     api365: Scores365Api,
     match: MatchItem,
   ): Long? {
-    val baseEpoch = if (match.epochMillis > 0L) match.epochMillis else System.currentTimeMillis()
+    val now = clock()
+    val baseEpoch = if (match.epochMillis > 0L) match.epochMillis else now
     val formatter = SCORES365_DATE_FORMAT.get()!!
     val primaryDay = formatter.format(baseEpoch)
-    val now = System.currentTimeMillis()
     val primaryGames = fetchScores365GamesForDay(api365, primaryDay, now)
 
     findBestMatching365GameId(primaryGames, match)?.let { return it }
@@ -3081,11 +4131,14 @@ class FootballRepository(
     return merged.values.toList()
   }
 
-  private fun enrichLineupWith365Scores(
-    espnLineup: List<MatchLineupPlayer>,
+  internal fun enrichLineupSourcesWith365Scores(
+    espnSources: List<EspnLineupSource>,
     s365Comp: Scores365CompetitorDto?,
     s365RootById: Map<Long, Scores365RootMemberDto>,
+    expectedEspnTeamId: String? = null,
+    reliablePlayerIdMap: Map<String, Long> = emptyMap(),
   ): List<MatchLineupPlayer> {
+    val espnLineup = espnSources.map { it.player }
     val s365Members = s365Comp?.lineups?.members.orEmpty()
     if (s365Members.isEmpty()) return espnLineup
 
@@ -3117,22 +4170,143 @@ class FootballRepository(
       }
     }
 
+    val validCandidates = s365Members
+      .filter { it.status == 1 || it.status == 2 }
+      .mapNotNull { m ->
+        val root = m.id?.let { s365RootById[it] } ?: return@mapNotNull null
+        m to root
+      }
+    if (validCandidates.isEmpty()) return espnLineup
+
     val needsPosEnrichment = espnLineup.any {
       it.isStarter && it.formationPlace == 0 && it.position.length <= 1
     }
 
-    val s365ByJersey = s365Members
-      .filter { it.status == 1 || it.status == 2 }
-      .mapNotNull { m ->
-        val root = m.id?.let { s365RootById[it] } ?: return@mapNotNull null
-        val j = root.jerseyNumber?.takeIf { it > 0 }?.toString() ?: return@mapNotNull null
-        j to (m to root)
-      }
-      .toMap()
+    // Detect duplicate jerseys within each side so jersey number alone is never treated as unique.
+    val espnJerseyCounts = espnSources
+      .mapNotNull { parseValidJersey(it.player.jersey) }
+      .groupingBy { it }
+      .eachCount()
+    val s365JerseyCounts = validCandidates
+      .mapNotNull { (_, root) -> root.jerseyNumber?.takeIf { it > 0 } }
+      .groupingBy { it }
+      .eachCount()
 
-    return espnLineup.map { player ->
-      val pair = s365ByJersey[player.jersey] ?: return@map player
-      val (matchedMember, matchedRoot) = pair
+    // Compute scored matches for each ESPN player; require multi-signal confidence & uniqueness.
+    data class ScoredCandidate(val espnIdx: Int, val s365Idx: Int, val score: Int, val reliableIdMatch: Boolean)
+
+    val candidateEdges = mutableListOf<ScoredCandidate>()
+    for (espnIdx in espnSources.indices) {
+      val src = espnSources[espnIdx]
+      // Require explicit matching team scope; never silently bypass missing or mismatched teamId.
+      if (expectedEspnTeamId.isNullOrBlank() || src.teamId.isNullOrBlank() || src.teamId != expectedEspnTeamId) {
+        continue
+      }
+      val espnJersey = parseValidJersey(src.player.jersey)
+      val reliableTargetId = src.athleteId?.let { reliablePlayerIdMap[it] }
+
+      for (s365Idx in validCandidates.indices) {
+        val (member, root) = validCandidates[s365Idx]
+        val isReliableIdMatch = reliableTargetId != null &&
+          (member.id == reliableTargetId || root.id == reliableTargetId)
+        val s365Jersey = root.jerseyNumber?.takeIf { it > 0 }
+        val jerseyMatched = espnJersey != null && s365Jersey != null && espnJersey == s365Jersey
+        val jerseyConflicted = espnJersey != null && s365Jersey != null && espnJersey != s365Jersey
+        val isDuplicateJersey = jerseyMatched &&
+          ((espnJerseyCounts[espnJersey] ?: 0) > 1 || (s365JerseyCounts[espnJersey] ?: 0) > 1)
+
+        val nameScore = computePlayerNameMatchScore(
+          espnRawName = src.rawName,
+          espnArabicName = src.player.name,
+          s365Name = root.name,
+          s365ShortName = root.shortName,
+          s365UrlSlug = root.nameForURL,
+        )
+
+        if (isReliableIdMatch) {
+          candidateEdges += ScoredCandidate(
+            espnIdx = espnIdx,
+            s365Idx = s365Idx,
+            score = 100 + nameScore + (if (jerseyMatched) 3 else 0),
+            reliableIdMatch = true,
+          )
+          continue
+        }
+
+        // Reject jersey conflicts and weak/missing name evidence unless resolved by a reliable player ID.
+        if (jerseyConflicted) continue
+        if (nameScore < 4) continue
+
+        val totalScore = when {
+          jerseyMatched && !isDuplicateJersey -> nameScore + 3
+          jerseyMatched -> nameScore + 1
+          else -> nameScore
+        }
+        val minRequired = when {
+          jerseyMatched && !isDuplicateJersey -> 7
+          jerseyMatched -> 6
+          else -> 5
+        }
+        if (totalScore >= minRequired) {
+          candidateEdges += ScoredCandidate(
+            espnIdx = espnIdx,
+            s365Idx = s365Idx,
+            score = totalScore,
+            reliableIdMatch = false,
+          )
+        }
+      }
+    }
+
+    // Bidirectional ambiguity check: reject any ESPN player with close competing 365Scores candidates
+    // AND any 365Scores player with close competing ESPN candidates (unless uniquely resolved by reliable ID).
+    val ambiguousEspn = HashSet<Int>()
+    for ((espnIdx, edges) in candidateEdges.groupBy { it.espnIdx }) {
+      val sorted = edges.sortedWith(
+        compareByDescending<ScoredCandidate> { it.reliableIdMatch }
+          .thenByDescending { it.score },
+      )
+      val best = sorted[0]
+      val second = sorted.getOrNull(1)
+      if (!best.reliableIdMatch && second != null && (best.score - second.score) < 2) {
+        ambiguousEspn += espnIdx
+      }
+    }
+
+    val ambiguousS365 = HashSet<Int>()
+    for ((s365Idx, edges) in candidateEdges.groupBy { it.s365Idx }) {
+      val sorted = edges.sortedWith(
+        compareByDescending<ScoredCandidate> { it.reliableIdMatch }
+          .thenByDescending { it.score },
+      )
+      val best = sorted[0]
+      val second = sorted.getOrNull(1)
+      if (!best.reliableIdMatch && second != null && (best.score - second.score) < 2) {
+        ambiguousS365 += s365Idx
+      }
+    }
+
+    val filteredEdges = candidateEdges.filter { edge ->
+      if (edge.reliableIdMatch) true
+      else edge.espnIdx !in ambiguousEspn && edge.s365Idx !in ambiguousS365
+    }
+
+    // Strict 1-to-1 assignment by highest confidence; one 365Scores member never enriches two ESPN players.
+    val assignedEspnToS365 = HashMap<Int, Int>()
+    val usedS365 = HashSet<Int>()
+    for (candidate in filteredEdges.sortedWith(
+      compareByDescending<ScoredCandidate> { it.reliableIdMatch }
+        .thenByDescending { it.score },
+    )) {
+      if (candidate.espnIdx in assignedEspnToS365 || candidate.s365Idx in usedS365) continue
+      assignedEspnToS365[candidate.espnIdx] = candidate.s365Idx
+      usedS365 += candidate.s365Idx
+    }
+
+    return espnSources.mapIndexed { idx, src ->
+      val player = src.player
+      val s365Idx = assignedEspnToS365[idx] ?: return@mapIndexed player
+      val (matchedMember, matchedRoot) = validCandidates[s365Idx]
       val arabicRootName = matchedRoot.name?.trim()?.takeIf { candidate ->
         candidate.isNotBlank() && candidate.any { ch -> ch in '\u0600'..'\u06FF' }
       }
@@ -3154,6 +4328,130 @@ class FootballRepository(
     }
   }
 
+  private fun parseValidJersey(raw: String): Int? =
+    raw.trim().toIntOrNull()?.takeIf { it > 0 }
+
+  private fun computePlayerNameMatchScore(
+    espnRawName: String,
+    espnArabicName: String,
+    s365Name: String?,
+    s365ShortName: String?,
+    s365UrlSlug: String?,
+  ): Int {
+    val latinScore = maxOf(
+      compareNormalizedNames(
+        normalizePersonLatinToken(espnRawName),
+        normalizePersonLatinToken(s365UrlSlug?.replace('-', ' ').orEmpty()),
+      ),
+      compareNormalizedNames(
+        normalizePersonLatinToken(espnRawName),
+        normalizePersonLatinToken(s365ShortName.orEmpty()),
+      ),
+      compareNormalizedNames(
+        normalizePersonLatinToken(espnRawName),
+        normalizePersonLatinToken(s365Name.orEmpty()),
+      ),
+    )
+    val arabicScore = maxOf(
+      compareNormalizedNames(
+        normalizePersonArabicToken(espnArabicName),
+        normalizePersonArabicToken(s365Name.orEmpty()),
+      ),
+      compareNormalizedNames(
+        normalizePersonArabicToken(espnArabicName),
+        normalizePersonArabicToken(s365ShortName.orEmpty()),
+      ),
+    )
+    return maxOf(latinScore, arabicScore)
+  }
+
+  private fun normalizePersonLatinToken(raw: String): String {
+    if (raw.isBlank() || raw.any { it in '\u0600'..'\u06FF' }) return ""
+    return Normalizer.normalize(raw, Normalizer.Form.NFD)
+      .replace(DIACRITICS_REGEX, "")
+      .lowercase(Locale.US)
+      .replace(NON_ALNUM_SPACE_REGEX, " ")
+      .replace(WHITESPACE_REGEX, " ")
+      .trim()
+  }
+
+  private fun normalizePersonArabicToken(raw: String): String {
+    if (raw.isBlank() || raw.none { it in '\u0600'..'\u06FF' }) return ""
+    return raw.trim()
+      .replace('أ', 'ا')
+      .replace('إ', 'ا')
+      .replace('آ', 'ا')
+      .replace('ة', 'ه')
+      .replace('ى', 'ي')
+      .replace(ARABIC_TASHKEEL_REGEX, "")
+      .replace(PUNCTUATION_SPACE_REGEX, " ")
+      .replace(WHITESPACE_REGEX, " ")
+      .trim()
+  }
+
+  private fun compareNormalizedNames(a: String, b: String): Int {
+    if (a.isBlank() || b.isBlank()) return 0
+    if (a == b) return 6
+    val aTokens = a.split(' ').filter { it.isNotEmpty() }
+    val bTokens = b.split(' ').filter { it.isNotEmpty() }
+    if (aTokens.isEmpty() || bTokens.isEmpty()) return 0
+
+    // Never match a mononym/surname-only string against a multi-token full name.
+    val aLast = aTokens.last()
+    val bLast = bTokens.last()
+    val aFirst = aTokens.first()
+    val bFirst = bTokens.first()
+    val lastExact = aLast.length >= 3 && aLast == bLast
+    val firstMatches = (aFirst.length >= 2 && bFirst.length >= 2 && aFirst == bFirst) ||
+      (aTokens.size > 1 && bTokens.size > 1 && aFirst.first() == bFirst.first())
+
+    if (aTokens.size >= 2 && bTokens.size >= 2 && lastExact && firstMatches) return 5
+
+    val aSig = aTokens.filter { it.length >= 3 }.toSet()
+    val bSig = bTokens.filter { it.length >= 3 }.toSet()
+    if (aSig.size >= 2 && bSig.size >= 2) {
+      val overlap = aSig.intersect(bSig).size
+      if (overlap >= 2 && overlap == minOf(aSig.size, bSig.size)) return 5
+      if (overlap >= 2) return 4
+    }
+
+    // Allow high full-name spelling similarity only when structure/first-name agrees (never surname-only).
+    val fullSim = normalizedSimilarity(a, b)
+    if (fullSim >= 0.88 && minOf(a.length, b.length) >= 6 &&
+      aTokens.size == bTokens.size && (aTokens.size == 1 || firstMatches)
+    ) {
+      return 4
+    }
+    return 0
+  }
+
+  private fun normalizedSimilarity(a: String, b: String): Double {
+    val maxLen = maxOf(a.length, b.length)
+    if (maxLen == 0) return 0.0
+    return (maxLen - levenshteinDistance(a, b)).toDouble() / maxLen.toDouble()
+  }
+
+  private fun levenshteinDistance(a: String, b: String): Int {
+    if (a == b) return 0
+    if (a.isEmpty()) return b.length
+    if (b.isEmpty()) return a.length
+    val prev = IntArray(b.length + 1) { it }
+    val curr = IntArray(b.length + 1)
+    for (i in a.indices) {
+      curr[0] = i + 1
+      for (j in b.indices) {
+        val cost = if (a[i] == b[j]) 0 else 1
+        curr[j + 1] = minOf(
+          curr[j] + 1,
+          prev[j + 1] + 1,
+          prev[j] + cost,
+        )
+      }
+      curr.copyInto(prev)
+    }
+    return prev[b.length]
+  }
+
   private fun resolveLineupStatus(
     matchStatus: MatchStatus,
     matchEpochMillis: Long,
@@ -3163,7 +4461,7 @@ class FootballRepository(
     s365AwayComp: Scores365CompetitorDto?,
     homeLineup: List<MatchLineupPlayer>,
     awayLineup: List<MatchLineupPlayer>,
-    nowMs: Long = System.currentTimeMillis(),
+    nowMs: Long = clock(),
   ): LineupStatus {
     val hasStarters = homeLineup.any { it.isStarter } || awayLineup.any { it.isStarter }
     val hasAnyLineup = homeLineup.isNotEmpty() || awayLineup.isNotEmpty()
@@ -3236,9 +4534,13 @@ class FootballRepository(
 
   private fun statusOrder(status: MatchStatus): Int = when (status) {
     MatchStatus.LIVE -> 0
-    MatchStatus.UPCOMING -> 1
-    MatchStatus.FINISHED -> 2
-    MatchStatus.POSTPONED -> 3
+    MatchStatus.SUSPENDED -> 1
+    MatchStatus.UPCOMING -> 2
+    MatchStatus.FINISHED -> 3
+    MatchStatus.POSTPONED -> 4
+    MatchStatus.ABANDONED -> 5
+    MatchStatus.CANCELED -> 6
+    MatchStatus.UNKNOWN -> 7
   }
 
   private fun parseIsoMillis(isoString: String): Long {
@@ -3473,21 +4775,243 @@ class FootballRepository(
     return slug.takeIf { it.length >= 3 }?.let { "league.$it" }
   }
 
+  private enum class FreshnessDecision {
+    INCOMING_FRESHER,
+    EXISTING_FRESHER,
+    INDETERMINATE,
+  }
+
+  private fun effectiveFetchedAtMs(match: MatchItem): Long = when {
+    match.fetchedAtMs > 0L -> match.fetchedAtMs
+    match.status == MatchStatus.LIVE && match.clockFetchedAtMs > 0L -> match.clockFetchedAtMs
+    else -> 0L
+  }
+
+  private fun statusAllowsScore(status: MatchStatus): Boolean =
+    status != MatchStatus.UPCOMING &&
+      status != MatchStatus.POSTPONED &&
+      status != MatchStatus.CANCELED
+
+  private fun hasCompleteScore(match: MatchItem): Boolean =
+    match.homeTeam.score != null && match.awayTeam.score != null
+
+  internal fun mergeMatchItem(
+    existing: MatchItem,
+    incoming: MatchItem,
+  ): MatchItem {
+    val existingSpecific = !isGenericLeagueSlug(existing.leagueSlug)
+    val incomingSpecific = !isGenericLeagueSlug(incoming.leagueSlug)
+
+    // 1. Choose primary match state strictly by explicit freshness evidence (never status rank or arrival order).
+    val decision = resolveMatchFreshness(existing = existing, incoming = incoming)
+    val incomingIsFresher = decision == FreshnessDecision.INCOMING_FRESHER
+    val primary = if (incomingIsFresher) incoming else existing
+    val secondary = if (incomingIsFresher) existing else incoming
+
+    // 2. Choose league metadata independently by specificity (never downgrade to "all" / stage / espn.*).
+    val leagueSource = when {
+      existingSpecific && !incomingSpecific -> existing
+      !existingSpecific && incomingSpecific -> incoming
+      else -> primary
+    }
+
+    // 3. Enforce atomic score pair integrity & prevent stale scores leaking into non-scored statuses.
+    val primaryAllowsScore = statusAllowsScore(primary.status)
+    val useSecondaryScorePair = primaryAllowsScore &&
+      !hasCompleteScore(primary) &&
+      statusAllowsScore(secondary.status) &&
+      hasCompleteScore(secondary)
+
+    val mergedHome = mergeTeamInfo(
+      primary = primary.homeTeam,
+      secondary = secondary.homeTeam,
+      primaryAllowsScore = primaryAllowsScore,
+      useSecondaryScorePair = useSecondaryScorePair,
+    )
+    val mergedAway = mergeTeamInfo(
+      primary = primary.awayTeam,
+      secondary = secondary.awayTeam,
+      primaryAllowsScore = primaryAllowsScore,
+      useSecondaryScorePair = useSecondaryScorePair,
+    )
+
+    val mergedLeagueLogo = leagueSource.leagueLogoUrl?.takeIf { it.isNotBlank() }
+      ?: primary.leagueLogoUrl?.takeIf { it.isNotBlank() }
+      ?: secondary.leagueLogoUrl?.takeIf { it.isNotBlank() }
+
+    val mergedKickoff = primary.kickoffTimeFormatted.takeIf { it.isNotBlank() && it != "--:--" }
+      ?: secondary.kickoffTimeFormatted.takeIf { it.isNotBlank() && it != "--:--" }
+      ?: primary.kickoffTimeFormatted
+
+    val mergedEvents = when {
+      !primaryAllowsScore -> emptyList()
+      primary.keyEvents.isEmpty() && primary.status == secondary.status -> secondary.keyEvents
+      decision == FreshnessDecision.INDETERMINATE &&
+        primary.status == secondary.status &&
+        secondary.keyEvents.size > primary.keyEvents.size -> secondary.keyEvents
+      else -> primary.keyEvents
+    }
+
+    val mergedMinuteDisplay = when {
+      primary.minuteDisplay.isNotBlank() && primary.minuteDisplay != "مباشر" -> primary.minuteDisplay
+      secondary.minuteDisplay.isNotBlank() && primary.status == secondary.status -> secondary.minuteDisplay
+      else -> primary.minuteDisplay.ifBlank { secondary.minuteDisplay }
+    }
+
+    // Keep liveClockSeconds and clockFetchedAtMs strictly paired from the same LIVE source.
+    val (mergedLiveClockSeconds, mergedClockFetchedAtMs) = if (primary.status == MatchStatus.LIVE) {
+      when {
+        primary.liveClockSeconds != null -> primary.liveClockSeconds to primary.clockFetchedAtMs
+        secondary.status == MatchStatus.LIVE && secondary.liveClockSeconds != null ->
+          secondary.liveClockSeconds to secondary.clockFetchedAtMs
+        else -> null to primary.clockFetchedAtMs
+      }
+    } else {
+      null to 0L
+    }
+
+    return primary.copy(
+      id = existing.id,
+      leagueSlug = leagueSource.leagueSlug,
+      leagueName = leagueSource.leagueName.ifBlank { primary.leagueName }.ifBlank { secondary.leagueName },
+      leagueArabicName = leagueSource.leagueArabicName.ifBlank { primary.leagueArabicName }.ifBlank { secondary.leagueArabicName },
+      leagueLogoUrl = mergedLeagueLogo,
+      dateIso = primary.dateIso.ifBlank { secondary.dateIso },
+      epochMillis = if (primary.epochMillis > 0L) primary.epochMillis else secondary.epochMillis,
+      kickoffTimeFormatted = mergedKickoff,
+      statusCode = primary.statusCode.ifBlank { secondary.statusCode },
+      minuteDisplay = mergedMinuteDisplay,
+      venueName = primary.venueName?.takeIf { it.isNotBlank() } ?: secondary.venueName,
+      venueCity = primary.venueCity?.takeIf { it.isNotBlank() } ?: secondary.venueCity,
+      homeTeam = mergedHome,
+      awayTeam = mergedAway,
+      keyEvents = mergedEvents,
+      liveClockSeconds = mergedLiveClockSeconds,
+      clockFetchedAtMs = mergedClockFetchedAtMs,
+      fetchedAtMs = primary.fetchedAtMs,
+    )
+  }
+
+  private fun resolveMatchFreshness(existing: MatchItem, incoming: MatchItem): FreshnessDecision {
+    // 1. Reliable fetch timestamp ALWAYS wins across all statuses (even if live clock rolled back or status changed).
+    val existingTs = effectiveFetchedAtMs(existing)
+    val incomingTs = effectiveFetchedAtMs(incoming)
+    if (existingTs > 0L && incomingTs > 0L && existingTs != incomingTs) {
+      return if (incomingTs > existingTs) {
+        FreshnessDecision.INCOMING_FRESHER
+      } else {
+        FreshnessDecision.EXISTING_FRESHER
+      }
+    }
+
+    // 2. Without differing fetch timestamps, compare live clock progression only when BOTH are LIVE.
+    if (existing.status == MatchStatus.LIVE && incoming.status == MatchStatus.LIVE) {
+      val existingClock = existing.liveClockSeconds
+      val incomingClock = incoming.liveClockSeconds
+      if (existingClock != null && incomingClock != null && existingClock != incomingClock) {
+        return if (incomingClock > existingClock) {
+          FreshnessDecision.INCOMING_FRESHER
+        } else {
+          FreshnessDecision.EXISTING_FRESHER
+        }
+      }
+      val existingMin = parseNumericMinuteOrNull(existing.minuteDisplay)
+      val incomingMin = parseNumericMinuteOrNull(incoming.minuteDisplay)
+      if (existingMin != null && incomingMin != null && existingMin != incomingMin) {
+        return if (incomingMin > existingMin) {
+          FreshnessDecision.INCOMING_FRESHER
+        } else {
+          FreshnessDecision.EXISTING_FRESHER
+        }
+      }
+    }
+
+    // 3. Do NOT guess freshness from status rank, score presence, event count, or arrival order.
+    return FreshnessDecision.INDETERMINATE
+  }
+
+  private fun parseNumericMinuteOrNull(display: String): Int? {
+    val m = CLOCK_SORT_REGEX.find(display) ?: return null
+    val base = m.groupValues[1].toIntOrNull() ?: return null
+    val extra = m.groupValues.getOrNull(2)?.toIntOrNull() ?: 0
+    return base * 100 + extra
+  }
+
+  private fun mergeTeamInfo(
+    primary: TeamInfo,
+    secondary: TeamInfo,
+    primaryAllowsScore: Boolean,
+    useSecondaryScorePair: Boolean,
+  ): TeamInfo {
+    val resolvedScore = when {
+      !primaryAllowsScore -> null
+      useSecondaryScorePair -> secondary.score
+      else -> primary.score
+    }
+    val resolvedWinner = when {
+      !primaryAllowsScore -> false
+      useSecondaryScorePair -> secondary.isWinner
+      else -> primary.isWinner
+    }
+    return primary.copy(
+      id = primary.id.ifBlank { secondary.id },
+      name = primary.name.ifBlank { secondary.name },
+      arabicName = primary.arabicName.ifBlank { secondary.arabicName },
+      abbreviation = primary.abbreviation.ifBlank { secondary.abbreviation },
+      logoUrl = primary.logoUrl?.takeIf { it.isNotBlank() } ?: secondary.logoUrl,
+      score = resolvedScore,
+      isWinner = resolvedWinner,
+      record = primary.record?.takeIf { it.isNotBlank() } ?: secondary.record,
+    )
+  }
+
+  private fun mergeMatchIntoConcurrentMap(
+    target: ConcurrentHashMap<String, MatchItem>,
+    incoming: MatchItem,
+  ): MatchItem = target.compute(incoming.id) { _, existing ->
+    if (existing == null) {
+      incoming
+    } else {
+      val merged = mergeMatchItem(existing = existing, incoming = incoming)
+      val liveClockCompatible = merged.status != MatchStatus.LIVE ||
+        merged.liveClockSeconds == null ||
+        merged.liveClockSeconds == incoming.liveClockSeconds
+      if (effectiveFetchedAtMs(existing) <= 0L &&
+        effectiveFetchedAtMs(incoming) > 0L &&
+        effectiveFetchedAtMs(merged) <= 0L &&
+        merged.status == incoming.status &&
+        merged.homeTeam.score == incoming.homeTeam.score &&
+        merged.awayTeam.score == incoming.awayTeam.score &&
+        liveClockCompatible
+      ) {
+        val clockMatchesIncoming = merged.status == MatchStatus.LIVE &&
+          merged.liveClockSeconds != null &&
+          merged.liveClockSeconds == incoming.liveClockSeconds &&
+          (existing.liveClockSeconds == null || existing.minuteDisplay == incoming.minuteDisplay)
+        val pairedClockFetchedAtMs = when {
+          merged.status != MatchStatus.LIVE -> 0L
+          clockMatchesIncoming -> incoming.clockFetchedAtMs
+          else -> merged.clockFetchedAtMs
+        }
+        merged.copy(
+          fetchedAtMs = incoming.fetchedAtMs,
+          clockFetchedAtMs = pairedClockFetchedAtMs,
+        )
+      } else {
+        merged
+      }
+    }
+  }!!
+
   private fun mergeMatchPreservingLeague(
     target: MutableMap<String, MatchItem>,
     incoming: MatchItem,
   ) {
     val existing = target[incoming.id]
-    if (existing == null) {
-      target[incoming.id] = incoming
-      return
-    }
-    val existingSpecific = !isGenericLeagueSlug(existing.leagueSlug)
-    val incomingSpecific = !isGenericLeagueSlug(incoming.leagueSlug)
-    target[incoming.id] = when {
-      existingSpecific && !incomingSpecific -> existing
-      !existingSpecific && incomingSpecific -> incoming
-      else -> existing
+    target[incoming.id] = if (existing == null) {
+      incoming
+    } else {
+      mergeMatchItem(existing = existing, incoming = incoming)
     }
   }
 
@@ -3525,7 +5049,7 @@ class FootballRepository(
           async {
             summarySemaphore.withPermit {
               val summary = withTimeoutOrNull(1_400L) {
-                runNetworkCatching { api.getMatchSummary(league = "all", eventId = sample.id) }.getOrNull()
+                runNetworkCatching { fetchMatchSummaryPayload(league = "all", eventId = sample.id).data }.getOrNull()
               }
               val headerLeague = summary?.header?.league?.takeIf { !isGenericAllLeagueDto(it) }
               if (headerLeague != null) {
@@ -3658,6 +5182,8 @@ class FootballRepository(
     val CLOCK_SORT_REGEX = Regex("(\\d+)(?:\\s*\\+\\s*(\\d+))?")
     val ROUND_DIGITS_REGEX = Regex("(?:matchweek|matchday|week|round)\\s*(\\d+)", RegexOption.IGNORE_CASE)
     val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+    val ARABIC_TASHKEEL_REGEX = Regex("[\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u0640]")
+    val PUNCTUATION_SPACE_REGEX = Regex("[.,'\"\\-_/()]+")
     val NON_ALNUM_SPACE_REGEX = Regex("[^a-z0-9\\s]")
     val WHITESPACE_REGEX = Regex("\\s+")
     val TEAM_STOP_WORDS = setOf("fc", "cf", "sc", "ac", "afc", "club", "de", "the", "utd")

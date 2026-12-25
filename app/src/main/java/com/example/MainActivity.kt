@@ -51,13 +51,6 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onDestroy() {
-    if (isFinishing && !isChangingConfigurations) {
-      (application as? MalaebApplication)?.clearAllSessionCaches() ?: run {
-        repository.clearSessionCache()
-        NetworkModule.clearCache()
-        MalaebImageLoader.clearCaches(applicationContext)
-      }
-    }
     super.onDestroy()
   }
 }

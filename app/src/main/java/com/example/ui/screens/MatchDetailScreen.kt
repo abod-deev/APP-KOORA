@@ -186,7 +186,10 @@ fun MatchDetailScreen(
   }
 
   val matchStatus = detailData?.match?.status ?: previewMatch?.status
-  val hasMatchStarted = matchStatus == MatchStatus.LIVE || matchStatus == MatchStatus.FINISHED
+  val hasMatchStarted = matchStatus == MatchStatus.LIVE ||
+    matchStatus == MatchStatus.FINISHED ||
+    matchStatus == MatchStatus.SUSPENDED ||
+    matchStatus == MatchStatus.ABANDONED
   val visibleTabs = remember(hasMatchStarted) {
     if (hasMatchStarted) {
       listOf(
@@ -527,7 +530,11 @@ private fun EditorialScoreboardHeader(
     MatchStatus.LIVE -> tokens.liveAccent
     MatchStatus.FINISHED -> tokens.winAccent
     MatchStatus.UPCOMING -> tokens.tealAccent
-    MatchStatus.POSTPONED -> tokens.upcomingAccent
+    MatchStatus.POSTPONED,
+    MatchStatus.SUSPENDED -> tokens.upcomingAccent
+    MatchStatus.CANCELED,
+    MatchStatus.ABANDONED -> tokens.liveAccent
+    MatchStatus.UNKNOWN -> tokens.textTertiary
   }
 
   Column(
@@ -623,18 +630,34 @@ private fun EditorialScoreboardHeader(
               horizontalAlignment = Alignment.CenterHorizontally,
               modifier = Modifier.padding(horizontal = 8.dp),
             ) {
-              if (match.status == MatchStatus.UPCOMING || match.status == MatchStatus.POSTPONED) {
-                val centerText = if (match.status == MatchStatus.POSTPONED) {
-                  stringResource(R.string.status_postponed)
-                } else {
-                  match.kickoffTimeFormatted
+              if (match.status == MatchStatus.UPCOMING ||
+                match.status == MatchStatus.POSTPONED ||
+                match.status == MatchStatus.CANCELED ||
+                ((match.status == MatchStatus.SUSPENDED ||
+                  match.status == MatchStatus.ABANDONED ||
+                  match.status == MatchStatus.UNKNOWN) &&
+                  (match.homeTeam.score == null || match.awayTeam.score == null))
+              ) {
+                val centerText = when (match.status) {
+                  MatchStatus.POSTPONED -> stringResource(R.string.status_postponed)
+                  MatchStatus.CANCELED -> stringResource(R.string.status_canceled)
+                  MatchStatus.ABANDONED -> stringResource(R.string.status_abandoned)
+                  MatchStatus.SUSPENDED -> stringResource(R.string.status_suspended)
+                  MatchStatus.UNKNOWN -> stringResource(R.string.status_unknown)
+                  else -> match.kickoffTimeFormatted
+                }
+                val centerColor = when (match.status) {
+                  MatchStatus.CANCELED,
+                  MatchStatus.ABANDONED -> tokens.liveAccent
+                  MatchStatus.UNKNOWN -> tokens.textSecondary
+                  else -> tokens.upcomingAccent
                 }
                 Text(
                   text = centerText,
                   style = MaterialTheme.typography.labelMedium.tabularNumeric().copy(
                     fontWeight = FontWeight.Bold,
                   ),
-                  color = tokens.upcomingAccent,
+                  color = centerColor,
                 )
               } else {
                 Text(
@@ -837,8 +860,33 @@ private fun EditorialScoreboardHeader(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier.padding(horizontal = MalaebSpacing.xs),
       ) {
-        if (match.status == MatchStatus.UPCOMING || match.status == MatchStatus.POSTPONED) {
-          if (match.status == MatchStatus.POSTPONED) {
+        if (match.status == MatchStatus.UPCOMING ||
+          match.status == MatchStatus.POSTPONED ||
+          match.status == MatchStatus.CANCELED ||
+          ((match.status == MatchStatus.SUSPENDED ||
+            match.status == MatchStatus.ABANDONED ||
+            match.status == MatchStatus.UNKNOWN) &&
+            (match.homeTeam.score == null || match.awayTeam.score == null))
+        ) {
+          if (match.status == MatchStatus.POSTPONED ||
+            match.status == MatchStatus.CANCELED ||
+            match.status == MatchStatus.ABANDONED ||
+            match.status == MatchStatus.SUSPENDED ||
+            match.status == MatchStatus.UNKNOWN
+          ) {
+            val statusTextRes = when (match.status) {
+              MatchStatus.CANCELED -> R.string.status_canceled
+              MatchStatus.ABANDONED -> R.string.status_abandoned
+              MatchStatus.SUSPENDED -> R.string.status_suspended
+              MatchStatus.UNKNOWN -> R.string.status_unknown
+              else -> R.string.status_postponed
+            }
+            val statusColor = when (match.status) {
+              MatchStatus.CANCELED,
+              MatchStatus.ABANDONED -> tokens.liveAccent
+              MatchStatus.UNKNOWN -> tokens.textSecondary
+              else -> tokens.upcomingAccent
+            }
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
               Text(
                 text = "--:--",
@@ -850,9 +898,9 @@ private fun EditorialScoreboardHeader(
             }
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-              text = stringResource(R.string.status_postponed),
+              text = stringResource(statusTextRes),
               style = MaterialTheme.typography.labelSmall,
-              color = tokens.upcomingAccent,
+              color = statusColor,
             )
           } else {
             val timeParts = match.kickoffTimeFormatted.trim().split(" ", limit = 2)

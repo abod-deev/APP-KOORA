@@ -3,17 +3,20 @@ package com.example.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.remote.ConnectivityObserver
 import com.example.data.remote.LeagueCatalog
 import com.example.data.repository.FootballRepository
 import com.example.domain.model.LineupStatus
 import com.example.domain.model.MatchDetailData
 import com.example.domain.model.MatchItem
 import com.example.domain.model.MatchStatus
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -31,6 +34,7 @@ class MatchDetailViewModel(
   private val repository: FootballRepository,
   private val leagueSlug: String,
   private val eventId: String,
+  private val connectivityObserver: ConnectivityObserver? = null,
 ) : ViewModel() {
 
   private val _uiState = MutableStateFlow<MatchDetailUiState>(
@@ -42,52 +46,167 @@ class MatchDetailViewModel(
   private val _standingsState = MutableStateFlow<LeagueStandingsUiState>(LeagueStandingsUiState.Loading)
   val standingsState: StateFlow<LeagueStandingsUiState> = _standingsState.asStateFlow()
 
+  private val isActiveForAutoRefresh = MutableStateFlow(true)
+  private var pendingReconnectRecovery: Boolean = connectivityObserver?.isOnline() == false
+  private var currentAutoRefreshIntervalMs: Long = 0L
+  private var lastDetailAttemptAtMs: Long = 0L
   private var loadJob: Job? = null
   private var loadRequestToken: Long = 0L
   private var autoRefreshJob: Job? = null
   private var standingsJob: Job? = null
+  private var standingsRequestToken: Long = 0L
   private var loadedStandingsSlug: String? = null
 
   init {
     val cachedDetail = repository.getCachedMatchDetail(eventId)
     val detailTtl = repository.recommendedDetailTtlMs(cachedDetail)
-    val needsRefresh = cachedDetail == null ||
-      cachedDetail.match.status == MatchStatus.LIVE ||
-      !repository.isMatchDetailFresh(eventId, ttlMs = detailTtl)
-    if (needsRefresh) {
+    val isFresh = cachedDetail != null && repository.isMatchDetailFresh(eventId, ttlMs = detailTtl)
+    if (!isFresh) {
       loadDetail(silent = cachedDetail != null)
     }
     val initialStatus = cachedDetail?.match?.status
-    if (initialStatus != MatchStatus.FINISHED && initialStatus != MatchStatus.POSTPONED) {
+    if (!isTerminalStatus(initialStatus)) {
       startLiveAutoRefresh()
+    }
+    observeConnectivityForRecovery()
+  }
+
+  private fun isTerminalStatus(status: MatchStatus?): Boolean =
+    status == MatchStatus.FINISHED ||
+      status == MatchStatus.CANCELED
+
+  private fun currentMatchAndLineup(): Pair<MatchItem?, LineupStatus> =
+    when (val state = _uiState.value) {
+      is MatchDetailUiState.Success -> state.data.match to state.data.lineupStatus
+      is MatchDetailUiState.Loading -> state.previewMatch to LineupStatus.NONE
+      is MatchDetailUiState.Error -> state.previewMatch to LineupStatus.NONE
+    }
+
+  private fun autoRefreshIntervalMs(nowMs: Long = repository.currentTimeMillis()): Long? {
+    val (match, lineupStatus) = currentMatchAndLineup()
+    val status = match?.status ?: return null
+    if (isTerminalStatus(status)) return null
+    return when (status) {
+      MatchStatus.LIVE -> 30_000L
+      MatchStatus.SUSPENDED -> 50_000L
+      MatchStatus.POSTPONED -> 4 * 60_000L
+      MatchStatus.ABANDONED -> 5 * 60_000L
+      MatchStatus.UNKNOWN -> 3 * 60_000L
+      MatchStatus.UPCOMING -> {
+        val epoch = match.epochMillis
+        when {
+          epoch > 0L && epoch <= nowMs + 60_000L -> {
+            val overdueMs = nowMs - epoch
+            when {
+              overdueMs <= 15 * 60_000L -> 30_000L
+              overdueMs <= 3 * 3_600_000L -> 60_000L
+              else -> 4 * 60_000L
+            }
+          }
+          epoch > 0L && epoch <= nowMs + 75 * 60_000L && lineupStatus != LineupStatus.OFFICIAL -> 30_000L
+          else -> null
+        }
+      }
+      MatchStatus.FINISHED, MatchStatus.CANCELED -> null
+    }
+  }
+
+  private fun isAutoRefreshEligible(nowMs: Long = repository.currentTimeMillis()): Boolean =
+    autoRefreshIntervalMs(nowMs) != null
+
+  fun setActiveForAutoRefresh(active: Boolean) {
+    val wasActive = isActiveForAutoRefresh.value
+    isActiveForAutoRefresh.value = active
+    if (!active) {
+      autoRefreshJob?.cancel()
+      autoRefreshJob = null
+      currentAutoRefreshIntervalMs = 0L
+      return
+    }
+    if (!wasActive) {
+      val online = connectivityObserver?.isOnline() != false
+      val recoveringFromOffline = pendingReconnectRecovery && online
+      if (recoveringFromOffline) {
+        pendingReconnectRecovery = false
+      }
+      val (match, _) = currentMatchAndLineup()
+      if (!isTerminalStatus(match?.status)) {
+        startLiveAutoRefresh()
+        if (online) {
+          val successData = (_uiState.value as? MatchDetailUiState.Success)?.data
+          val ttl = repository.recommendedDetailTtlMs(successData).coerceAtLeast(25_000L)
+          val stale = successData == null || !repository.isMatchDetailFresh(eventId, ttlMs = ttl)
+          val shouldRefresh = (recoveringFromOffline && (_uiState.value is MatchDetailUiState.Error || (_uiState.value is MatchDetailUiState.Loading && loadJob?.isActive != true) || isAutoRefreshEligible())) ||
+            (stale && (_uiState.value is MatchDetailUiState.Error || isAutoRefreshEligible()))
+          if (shouldRefresh) {
+            loadDetail(
+              silent = _uiState.value is MatchDetailUiState.Success,
+              forceRefresh = recoveringFromOffline,
+            )
+          }
+        }
+      } else if (recoveringFromOffline && _uiState.value is MatchDetailUiState.Error) {
+        loadDetail(silent = false, forceRefresh = true)
+      }
+      if (recoveringFromOffline && loadedStandingsSlug != null && _standingsState.value is LeagueStandingsUiState.Error) {
+        loadStandingsIfNeeded(forceRefresh = true)
+      }
+    }
+  }
+
+  @OptIn(FlowPreview::class)
+  private fun observeConnectivityForRecovery() {
+    val observer = connectivityObserver ?: return
+    viewModelScope.launch {
+      observer.observeIsOnline()
+        .debounce(350L)
+        .collect { online ->
+          if (!online) {
+            pendingReconnectRecovery = true
+            return@collect
+          }
+          if (!pendingReconnectRecovery) return@collect
+          if (!isActiveForAutoRefresh.value) return@collect
+          pendingReconnectRecovery = false
+          val successData = (_uiState.value as? MatchDetailUiState.Success)?.data
+          val ttl = repository.recommendedDetailTtlMs(successData).coerceAtLeast(25_000L)
+          val shouldRecoverDetail = _uiState.value is MatchDetailUiState.Error ||
+            (_uiState.value is MatchDetailUiState.Loading && loadJob?.isActive != true) ||
+            (successData != null && isAutoRefreshEligible() && !repository.isMatchDetailFresh(eventId, ttlMs = ttl))
+          if (shouldRecoverDetail) {
+            loadDetail(silent = _uiState.value is MatchDetailUiState.Success, forceRefresh = true)
+          }
+          if (loadedStandingsSlug != null && _standingsState.value is LeagueStandingsUiState.Error) {
+            loadStandingsIfNeeded(forceRefresh = true)
+          }
+        }
     }
   }
 
   private fun startLiveAutoRefresh() {
+    if (!isActiveForAutoRefresh.value) return
+    val initialInterval = autoRefreshIntervalMs() ?: 30_000L
+    currentAutoRefreshIntervalMs = initialInterval
     autoRefreshJob?.cancel()
     autoRefreshJob = viewModelScope.launch {
       while (isActive) {
-        delay(30_000L)
-        val (match, lineupStatus) = when (val state = _uiState.value) {
-          is MatchDetailUiState.Success -> state.data.match to state.data.lineupStatus
-          is MatchDetailUiState.Loading -> state.previewMatch to LineupStatus.NONE
-          is MatchDetailUiState.Error -> state.previewMatch to LineupStatus.NONE
-        }
-        val status = match?.status
-        if (status == MatchStatus.FINISHED || status == MatchStatus.POSTPONED) {
+        val intervalMs = autoRefreshIntervalMs() ?: 30_000L
+        currentAutoRefreshIntervalMs = intervalMs
+        delay(intervalMs)
+        if (!isActiveForAutoRefresh.value) break
+        if (connectivityObserver?.isOnline() == false) continue
+        val (match, _) = currentMatchAndLineup()
+        if (isTerminalStatus(match?.status)) {
           break
         }
-        val nowMs = System.currentTimeMillis()
-        val isWithinOfficialLineupWindow = status == MatchStatus.UPCOMING &&
-          match.epochMillis > 0L &&
-          match.epochMillis <= nowMs + 75 * 60_000L &&
-          lineupStatus != LineupStatus.OFFICIAL
-        val isLiveOrStarting = status == MatchStatus.LIVE ||
-          (status == MatchStatus.UPCOMING && match.epochMillis > 0L && match.epochMillis <= nowMs + 60_000L) ||
-          isWithinOfficialLineupWindow
-        if (isLiveOrStarting) {
-          loadDetail(silent = true)
+        val nowMs = repository.currentTimeMillis()
+        val activeInterval = autoRefreshIntervalMs(nowMs) ?: continue
+        val minGapMs = (activeInterval - 10_000L).coerceAtLeast(20_000L)
+        val elapsedSinceAttempt = nowMs - lastDetailAttemptAtMs
+        if (lastDetailAttemptAtMs > 0L && elapsedSinceAttempt in 0L until minGapMs) {
+          continue
         }
+        loadDetail(silent = true)
       }
     }
   }
@@ -115,7 +234,8 @@ class MatchDetailViewModel(
     val targetSlug = resolvedLeagueSlug()
     if (!forceRefresh &&
       loadedStandingsSlug == targetSlug &&
-      _standingsState.value is LeagueStandingsUiState.Success
+      _standingsState.value is LeagueStandingsUiState.Success &&
+      repository.isLeagueStandingsFresh(targetSlug)
     ) {
       return
     }
@@ -130,6 +250,7 @@ class MatchDetailViewModel(
     if (!forceRefresh && standingsJob?.isActive == true && loadedStandingsSlug == targetSlug) {
       return
     }
+    val token = ++standingsRequestToken
     standingsJob?.cancel()
     loadedStandingsSlug = targetSlug
     standingsJob = viewModelScope.launch {
@@ -140,6 +261,7 @@ class MatchDetailViewModel(
         leagueSlug = targetSlug,
         forceRefresh = forceRefresh,
       )
+      if (standingsRequestToken != token) return@launch
       _standingsState.value = result.fold(
         onSuccess = { LeagueStandingsUiState.Success(it) },
         onFailure = { error ->
@@ -165,6 +287,7 @@ class MatchDetailViewModel(
   ) {
     if (silent && loadJob?.isActive == true) return
     val token = ++loadRequestToken
+    lastDetailAttemptAtMs = repository.currentTimeMillis()
     loadJob?.cancel()
     loadJob = viewModelScope.launch {
       try {
@@ -182,14 +305,9 @@ class MatchDetailViewModel(
           forceRefresh = forceRefresh,
         )
         if (loadRequestToken != token) return@launch
+        lastDetailAttemptAtMs = repository.currentTimeMillis()
         _uiState.value = result.fold(
           onSuccess = { detail ->
-            if (detail.match.status == MatchStatus.FINISHED ||
-              detail.match.status == MatchStatus.POSTPONED
-            ) {
-              autoRefreshJob?.cancel()
-              autoRefreshJob = null
-            }
             val prevErrors = (_uiState.value as? MatchDetailUiState.Success)?.refreshErrorCount ?: 0
             MatchDetailUiState.Success(
               data = detail,
@@ -216,6 +334,20 @@ class MatchDetailViewModel(
             }
           },
         )
+        result.onSuccess { detail ->
+          if (isTerminalStatus(detail.match.status)) {
+            autoRefreshJob?.cancel()
+            autoRefreshJob = null
+            currentAutoRefreshIntervalMs = 0L
+          } else if (isActiveForAutoRefresh.value) {
+            val neededInterval = autoRefreshIntervalMs()
+            if (autoRefreshJob?.isActive != true ||
+              (neededInterval != null && (currentAutoRefreshIntervalMs == 0L || neededInterval < currentAutoRefreshIntervalMs))
+            ) {
+              startLiveAutoRefresh()
+            }
+          }
+        }
       } finally {
         if (loadRequestToken == token) {
           val current = _uiState.value
@@ -231,10 +363,11 @@ class MatchDetailViewModel(
     private val repository: FootballRepository,
     private val leagueSlug: String,
     private val eventId: String,
+    private val connectivityObserver: ConnectivityObserver? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
-      return MatchDetailViewModel(repository, leagueSlug, eventId) as T
+      return MatchDetailViewModel(repository, leagueSlug, eventId, connectivityObserver) as T
     }
   }
 }

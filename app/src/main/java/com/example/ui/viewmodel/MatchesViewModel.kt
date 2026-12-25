@@ -17,6 +17,7 @@ import com.example.domain.model.MatchStatus
 import com.example.domain.model.MatchStatusCounts
 import com.example.domain.model.ThemePreference
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
@@ -114,9 +116,10 @@ class MatchesViewModel(
   private val repository: FootballRepository,
   private val preferencesRepository: UserPreferencesRepository,
   private val connectivityObserver: ConnectivityObserver? = null,
+  private val todayProvider: () -> MatchDay = { MatchDay.today() },
 ) : ViewModel() {
 
-  private val selectedDate = MutableStateFlow(MatchDay.today())
+  private val selectedDate = MutableStateFlow(todayProvider())
   private val selectedFilter = MutableStateFlow(MatchFilter.ALL)
   private val onlyFavorites = MutableStateFlow(false)
   private val searchQuery = MutableStateFlow("")
@@ -131,6 +134,15 @@ class MatchesViewModel(
   private val todayMatchesResult = MutableStateFlow<Result<List<MatchItem>>?>(null)
   private val liveMatchesResult = MutableStateFlow<Result<List<MatchItem>>?>(null)
 
+  private val isForegroundActive = MutableStateFlow(true)
+  private var lastLiveSyncAtMs: Long = 0L
+  private var lastReconnectRecoveryAtMs: Long = 0L
+  private var lastKnownToday: MatchDay = todayProvider()
+  private var currentLoopIntervalMs: Long = 0L
+  private var wasOfflineAfterLaunch: Boolean = false
+  private val sessionStartLock = Any()
+  private var onlineSessionStarted = false
+
   private var loadMatchesJob: Job? = null
   private var loadMatchesToken: Long = 0L
   private var loadTodayJob: Job? = null
@@ -139,6 +151,9 @@ class MatchesViewModel(
   private var loadLiveToken: Long = 0L
   private var refreshLiveTodayJob: Job? = null
   private var refreshLiveTodayToken: Long = 0L
+  private var reconnectRecoveryJob: Job? = null
+  private var liveAutoLoopJob: Job? = null
+  private var lastSyncedFavoriteMeta: Map<String, Pair<String, String?>> = emptyMap()
 
   private val prefFlows = combine(
     preferencesRepository.hiddenLeaguesFlow,
@@ -210,7 +225,7 @@ class MatchesViewModel(
     val rawResult = feed.dayPayload?.takeIf { it.day == date }?.result
     val todayResult = feed.todayResult
     val liveResult = feed.liveResult
-    val today = MatchDay.today()
+    val today = todayProvider()
 
     val dayMatchesRaw = rawResult?.getOrNull().orEmpty()
     val livePool = liveResult?.getOrNull().orEmpty()
@@ -432,18 +447,39 @@ class MatchesViewModel(
     } else {
       hasOpenedOnline.value = true
       requiresOnlineConnection.value = false
-      startOnlineSession()
+      ensureOnlineSessionStarted()
     }
     startLiveAutoRefreshLoop()
     observeConnectivityForGate()
   }
 
-  private fun startOnlineSession() {
-    loadMatches(day = selectedDate.value, forceRefresh = false)
-    if (selectedDate.value != MatchDay.today()) {
-      loadTodayMatchesIfNeeded(forceRefresh = false)
+  private fun ensureOnlineSessionStarted() {
+    val shouldStart = synchronized(sessionStartLock) {
+      if (onlineSessionStarted) {
+        false
+      } else {
+        onlineSessionStarted = true
+        true
+      }
     }
-    loadLiveMatches(forceRefresh = false)
+    if (shouldStart) {
+      startOnlineSession()
+    }
+  }
+
+  private fun startOnlineSession() {
+    val today = todayProvider()
+    if (selectedDate.value == today) {
+      refreshTodayAndLiveSchedule(
+        forceRefresh = false,
+        showScheduleSpinner = false,
+        showLiveSpinner = false,
+      )
+    } else {
+      loadMatches(day = selectedDate.value, forceRefresh = false)
+      loadTodayMatchesIfNeeded(forceRefresh = false)
+      loadLiveMatches(forceRefresh = false)
+    }
     if (repository.shouldWarmUpOnLaunch) {
       viewModelScope.launch {
         val preferred = runCatching {
@@ -451,22 +487,138 @@ class MatchesViewModel(
           (prefs.leagueOrder + LeagueCatalog.topPresetSlugs).distinct()
         }.getOrDefault(LeagueCatalog.topPresetSlugs.toList())
         repository.warmUpCacheOnLaunch(
-          referenceToday = MatchDay.today(),
+          referenceToday = todayProvider(),
           preferredLeagueSlugs = preferred,
         )
       }
     }
   }
 
+  fun setForegroundActive(active: Boolean) {
+    val wasActive = isForegroundActive.value
+    isForegroundActive.value = active
+    if (!active) {
+      reconnectRecoveryJob?.cancel()
+      reconnectRecoveryJob = null
+      return
+    }
+    if (!wasActive && hasOpenedOnline.value && connectivityObserver?.isOnline() != false) {
+      val nowMs = repository.currentTimeMillis()
+      val today = todayProvider()
+      val dayRolledOver = handleDayRolloverIfNeeded(today)
+      if (wasOfflineAfterLaunch) {
+        wasOfflineAfterLaunch = false
+        scheduleReconnectRecovery(forceTodayRefresh = dayRolledOver)
+        adjustLiveAutoRefreshLoopIfNeeded(nowMs)
+        return
+      }
+      val elapsed = nowMs - lastLiveSyncAtMs
+      val todayMissingOrFailed = todayMatchesResult.value == null || todayMatchesResult.value?.isFailure == true
+      val liveMissingOrFailed = liveMatchesResult.value == null || liveMatchesResult.value?.isFailure == true
+      val todayCacheStale = !repository.isDateCacheFresh(today, nowMs)
+      val activeNeedsRefresh = hasActiveOrImminentTodayOrLive(nowMs) &&
+        (lastLiveSyncAtMs <= 0L || elapsed !in 0L until 30_000L)
+      if (dayRolledOver || todayMissingOrFailed || liveMissingOrFailed || todayCacheStale || activeNeedsRefresh) {
+        refreshTodayAndLiveSchedule(
+          forceRefresh = dayRolledOver || todayMissingOrFailed || liveMissingOrFailed || todayCacheStale || activeNeedsRefresh,
+          showScheduleSpinner = false,
+          showLiveSpinner = false,
+        )
+      }
+      val currentDay = selectedDate.value
+      if (currentDay != today) {
+        val selectedPayload = rawMatchesState.value?.takeIf { it.day == currentDay }?.result
+        if (selectedPayload == null || selectedPayload.isFailure || !repository.isDateCacheFresh(currentDay, nowMs)) {
+          loadMatches(day = currentDay, forceRefresh = selectedPayload?.isFailure == true)
+        }
+      }
+      adjustLiveAutoRefreshLoopIfNeeded(nowMs)
+    }
+  }
+
+  @OptIn(FlowPreview::class)
   private fun observeConnectivityForGate() {
     val observer = connectivityObserver ?: return
     viewModelScope.launch {
-      observer.observeIsOnline().collect { online ->
-        if (online && !hasOpenedOnline.value) {
-          hasOpenedOnline.value = true
-          requiresOnlineConnection.value = false
-          isCheckingConnection.value = false
-          startOnlineSession()
+      var lastOnlineState: Boolean? = null
+      observer.observeIsOnline()
+        .debounce { online -> if (!hasOpenedOnline.value && online) 0L else 350L }
+        .collect { online ->
+          if (!online) {
+            if (hasOpenedOnline.value) {
+              wasOfflineAfterLaunch = true
+            }
+            lastOnlineState = false
+            return@collect
+          }
+          if (!hasOpenedOnline.value) {
+            hasOpenedOnline.value = true
+            requiresOnlineConnection.value = false
+            isCheckingConnection.value = false
+            ensureOnlineSessionStarted()
+          } else if (wasOfflineAfterLaunch || lastOnlineState == false) {
+            if (!isForegroundActive.value) {
+              wasOfflineAfterLaunch = true
+            } else {
+              wasOfflineAfterLaunch = false
+              scheduleReconnectRecovery()
+            }
+          }
+          lastOnlineState = true
+        }
+    }
+  }
+
+  private fun handleDayRolloverIfNeeded(today: MatchDay = todayProvider()): Boolean {
+    val previousToday = lastKnownToday
+    if (today == previousToday) return false
+    lastKnownToday = today
+    if (selectedDate.value == previousToday) {
+      selectedDate.value = today
+    }
+    return true
+  }
+
+  private fun scheduleReconnectRecovery(forceTodayRefresh: Boolean = false) {
+    if (!hasOpenedOnline.value || !isForegroundActive.value) return
+    val nowMs = repository.currentTimeMillis()
+    val hasErroredFeed = rawMatchesState.value?.result?.isFailure == true ||
+      todayMatchesResult.value?.isFailure == true ||
+      liveMatchesResult.value?.isFailure == true
+    val elapsed = nowMs - lastReconnectRecoveryAtMs
+    if (!forceTodayRefresh && !hasErroredFeed && lastReconnectRecoveryAtMs > 0L && elapsed in 0L until 1_500L) {
+      return
+    }
+    lastReconnectRecoveryAtMs = nowMs
+    reconnectRecoveryJob?.cancel()
+    reconnectRecoveryJob = viewModelScope.launch {
+      val today = todayProvider()
+      val dayRolledOver = handleDayRolloverIfNeeded(today)
+      val currentDay = selectedDate.value
+      val currentPayload = rawMatchesState.value?.takeIf { it.day == currentDay }?.result
+
+      val todayErroredOrMissing = todayMatchesResult.value?.isFailure == true ||
+        liveMatchesResult.value?.isFailure == true ||
+        todayMatchesResult.value == null ||
+        liveMatchesResult.value == null
+      val todayStale = !repository.isDateCacheFresh(today) ||
+        !repository.isLiveCacheFresh() ||
+        hasActiveOrImminentTodayOrLive(nowMs)
+
+      if (forceTodayRefresh || dayRolledOver || todayErroredOrMissing || todayStale) {
+        refreshTodayAndLiveSchedule(
+          forceRefresh = true,
+          showScheduleSpinner = currentDay == today && currentPayload?.isSuccess != true,
+          showLiveSpinner = false,
+        )
+      }
+
+      if (currentDay != today) {
+        val selectedNeedsRecover = currentPayload == null ||
+          currentPayload.isFailure ||
+          !repository.isDateCacheFresh(currentDay)
+        if (selectedNeedsRecover) {
+          loadMatches(day = currentDay, forceRefresh = currentPayload?.isFailure == true)
         }
       }
     }
@@ -479,14 +631,14 @@ class MatchesViewModel(
       if (onlineNow) {
         hasOpenedOnline.value = true
         requiresOnlineConnection.value = false
-        startOnlineSession()
+        ensureOnlineSessionStarted()
       } else {
         delay(250L)
         val rechecked = connectivityObserver.isOnline()
         if (rechecked) {
           hasOpenedOnline.value = true
           requiresOnlineConnection.value = false
-          startOnlineSession()
+          ensureOnlineSessionStarted()
         } else {
           requiresOnlineConnection.value = true
         }
@@ -499,7 +651,7 @@ class MatchesViewModel(
     if (selectedDate.value == day) return
     selectedDate.value = day
     loadMatches(day = day, forceRefresh = false)
-    if (todayMatchesResult.value == null && day != MatchDay.today()) {
+    if (todayMatchesResult.value == null && day != todayProvider()) {
       loadTodayMatchesIfNeeded(forceRefresh = false)
     }
   }
@@ -521,50 +673,141 @@ class MatchesViewModel(
   }
 
   fun refresh() {
-    loadMatches(day = selectedDate.value, forceRefresh = true)
-    if (selectedDate.value == MatchDay.today()) {
-      loadLiveMatches(forceRefresh = true)
-    } else if (todayMatchesResult.value == null) {
-      loadTodayMatchesIfNeeded(forceRefresh = false)
+    val today = todayProvider()
+    val currentDay = selectedDate.value
+    if (currentDay == today) {
+      refreshTodayAndLiveSchedule(
+        forceRefresh = true,
+        showScheduleSpinner = true,
+        showLiveSpinner = true,
+      )
+    } else {
+      loadMatches(day = currentDay, forceRefresh = true)
+      if (todayMatchesResult.value == null || !repository.isDateCacheFresh(today)) {
+        loadTodayMatchesIfNeeded(forceRefresh = false)
+      }
     }
   }
 
   fun refreshLiveToday() {
-    val today = MatchDay.today()
+    refreshTodayAndLiveSchedule(
+      forceRefresh = true,
+      showScheduleSpinner = false,
+      showLiveSpinner = true,
+    )
+  }
+
+  fun refreshLiveTodayIfStale() {
+    if (isRefreshingLive.value && refreshLiveTodayJob?.isActive == true) return
+    if (repository.isLiveCacheFresh() &&
+      todayMatchesResult.value?.isSuccess == true &&
+      liveMatchesResult.value?.isSuccess == true
+    ) {
+      return
+    }
+    refreshTodayAndLiveSchedule(
+      forceRefresh = !repository.isLiveCacheFresh(),
+      showScheduleSpinner = false,
+      showLiveSpinner = true,
+    )
+  }
+
+  private fun refreshTodayAndLiveSchedule(
+    forceRefresh: Boolean,
+    showScheduleSpinner: Boolean,
+    showLiveSpinner: Boolean,
+  ) {
+    val today = todayProvider()
     val token = ++refreshLiveTodayToken
     refreshLiveTodayJob?.cancel()
-    isRefreshingLive.value = true
+    val capturedScheduleToken = if (showScheduleSpinner || selectedDate.value == today) {
+      if (showScheduleSpinner) {
+        loadMatchesJob?.cancel()
+        ++loadMatchesToken
+      } else {
+        loadMatchesToken
+      }
+    } else {
+      loadMatchesToken
+    }
+
+    if (!forceRefresh) {
+      val cachedToday = repository.getCachedMatchesForDate(today)
+      val cachedLive = repository.getCachedLiveMatches()
+      if (cachedToday != null) {
+        todayMatchesResult.value = Result.success(cachedToday)
+        if (selectedDate.value == today && loadMatchesToken == capturedScheduleToken) {
+          rawMatchesState.value = DayMatchesPayload(today, Result.success(cachedToday))
+        }
+      }
+      if (cachedLive != null) {
+        liveMatchesResult.value = Result.success(cachedLive)
+      }
+      if (cachedToday != null && cachedLive != null) {
+        syncFavoriteTeamsMetadata(cachedToday + cachedLive)
+        if (repository.isDateCacheFresh(today) && repository.isLiveCacheFresh()) {
+          isRefreshing.value = false
+          isRefreshingLive.value = false
+          return
+        }
+      }
+    }
+
+    if (showScheduleSpinner) {
+      isRefreshing.value = true
+    } else if (!forceRefresh &&
+      selectedDate.value == today &&
+      rawMatchesState.value?.takeIf { it.day == today }?.result?.isSuccess != true
+    ) {
+      rawMatchesState.value = null
+    }
+    if (showLiveSpinner) {
+      isRefreshingLive.value = true
+    }
+
     refreshLiveTodayJob = viewModelScope.launch {
       try {
-        val existingToday = todayMatchesResult.value?.getOrNull()
-        val (liveResultDeferred, result) = coroutineScope {
-          val liveDef = async {
-            repository.getLiveMatches(forceRefresh = true, referenceToday = today)
-          }
-          val todayDef = async {
-            if (existingToday.isNullOrEmpty()) {
-              repository.getMatchesForDate(day = today, forceRefresh = true)
-            } else {
-              repository.refreshLiveMatches(day = today)
-            }
-          }
-          liveDef.await() to todayDef.await()
-        }
+        val result = repository.refreshTodayAndLive(
+          referenceToday = today,
+          forceRefresh = forceRefresh,
+        )
         if (refreshLiveTodayToken != token) return@launch
-        if (liveResultDeferred.isSuccess || liveMatchesResult.value?.isSuccess != true) {
-          liveMatchesResult.value = liveResultDeferred
-        }
-        if (result.isSuccess || todayMatchesResult.value?.isSuccess != true) {
-          todayMatchesResult.value = result
-        }
-        if (selectedDate.value == today && result.isSuccess) {
-          rawMatchesState.value = DayMatchesPayload(today, result)
-        }
-        liveResultDeferred.getOrNull()?.let { syncFavoriteTeamsMetadata(it) }
-        result.getOrNull()?.let { syncFavoriteTeamsMetadata(it) }
+
+        result.fold(
+          onSuccess = { sync ->
+            val syncNowMs = repository.currentTimeMillis()
+            lastLiveSyncAtMs = syncNowMs
+            lastKnownToday = today
+            val liveSuccess = Result.success(sync.liveMatches)
+            val todaySuccess = Result.success(sync.todayMatches)
+            liveMatchesResult.value = liveSuccess
+            todayMatchesResult.value = todaySuccess
+            if (selectedDate.value == today && loadMatchesToken == capturedScheduleToken) {
+              rawMatchesState.value = DayMatchesPayload(today, todaySuccess)
+            }
+            syncFavoriteTeamsMetadata(sync.liveMatches + sync.todayMatches)
+            adjustLiveAutoRefreshLoopIfNeeded(syncNowMs)
+          },
+          onFailure = { error ->
+            val failure = Result.failure<List<MatchItem>>(error)
+            if (liveMatchesResult.value?.isSuccess != true) {
+              liveMatchesResult.value = failure
+            }
+            if (todayMatchesResult.value?.isSuccess != true) {
+              todayMatchesResult.value = failure
+            }
+            if (selectedDate.value == today && loadMatchesToken == capturedScheduleToken) {
+              val existingForDay = rawMatchesState.value?.takeIf { it.day == today }?.result
+              if (existingForDay?.isSuccess != true) {
+                rawMatchesState.value = DayMatchesPayload(today, failure)
+              }
+            }
+          },
+        )
       } finally {
         if (refreshLiveTodayToken == token) {
-          isRefreshingLive.value = false
+          if (showLiveSpinner) isRefreshingLive.value = false
+          if (showScheduleSpinner) isRefreshing.value = false
         }
       }
     }
@@ -671,27 +914,37 @@ class MatchesViewModel(
     if (matches.isEmpty()) return
     val currentFavIds = screenState.value.favoriteTeamIds
     if (currentFavIds.isEmpty()) return
-    val resolved = mutableListOf<FavoriteTeamInfo>()
+    val changed = mutableListOf<FavoriteTeamInfo>()
     val seen = HashSet<String>()
+    val nextSynced = HashMap<String, Pair<String, String?>>(lastSyncedFavoriteMeta)
     matches.forEach { match ->
       if (match.homeTeam.id in currentFavIds && seen.add(match.homeTeam.id)) {
-        resolved += FavoriteTeamInfo(
-          id = match.homeTeam.id,
-          arabicName = match.homeTeam.arabicName,
-          logoUrl = match.homeTeam.logoUrl,
-        )
+        val signature = match.homeTeam.arabicName to match.homeTeam.logoUrl
+        if (lastSyncedFavoriteMeta[match.homeTeam.id] != signature) {
+          nextSynced[match.homeTeam.id] = signature
+          changed += FavoriteTeamInfo(
+            id = match.homeTeam.id,
+            arabicName = match.homeTeam.arabicName,
+            logoUrl = match.homeTeam.logoUrl,
+          )
+        }
       }
       if (match.awayTeam.id in currentFavIds && seen.add(match.awayTeam.id)) {
-        resolved += FavoriteTeamInfo(
-          id = match.awayTeam.id,
-          arabicName = match.awayTeam.arabicName,
-          logoUrl = match.awayTeam.logoUrl,
-        )
+        val signature = match.awayTeam.arabicName to match.awayTeam.logoUrl
+        if (lastSyncedFavoriteMeta[match.awayTeam.id] != signature) {
+          nextSynced[match.awayTeam.id] = signature
+          changed += FavoriteTeamInfo(
+            id = match.awayTeam.id,
+            arabicName = match.awayTeam.arabicName,
+            logoUrl = match.awayTeam.logoUrl,
+          )
+        }
       }
     }
-    if (resolved.isNotEmpty()) {
+    if (changed.isNotEmpty()) {
+      lastSyncedFavoriteMeta = nextSynced
       viewModelScope.launch {
-        preferencesRepository.cacheFavoriteTeamsMeta(resolved)
+        preferencesRepository.cacheFavoriteTeamsMeta(changed)
       }
     }
   }
@@ -855,7 +1108,7 @@ class MatchesViewModel(
   }
 
   private fun loadMatches(day: MatchDay, forceRefresh: Boolean) {
-    val today = MatchDay.today()
+    val today = todayProvider()
     val token = ++loadMatchesToken
     loadMatchesJob?.cancel()
     if (!forceRefresh) {
@@ -923,7 +1176,7 @@ class MatchesViewModel(
   }
 
   private fun loadTodayMatchesIfNeeded(forceRefresh: Boolean) {
-    val today = MatchDay.today()
+    val today = todayProvider()
     val token = ++loadTodayToken
     loadTodayJob?.cancel()
     loadTodayJob = viewModelScope.launch {
@@ -944,7 +1197,7 @@ class MatchesViewModel(
   }
 
   private fun loadLiveMatches(forceRefresh: Boolean) {
-    val today = MatchDay.today()
+    val today = todayProvider()
     val token = ++loadLiveToken
     loadLiveJob?.cancel()
     loadLiveJob = viewModelScope.launch {
@@ -957,6 +1210,9 @@ class MatchesViewModel(
       }
       val result = repository.getLiveMatches(forceRefresh = forceRefresh, referenceToday = today)
       if (loadLiveToken != token) return@launch
+      if (result.isSuccess) {
+        lastLiveSyncAtMs = repository.currentTimeMillis()
+      }
       if (result.isSuccess || liveMatchesResult.value?.isSuccess != true) {
         liveMatchesResult.value = result
       }
@@ -964,33 +1220,96 @@ class MatchesViewModel(
     }
   }
 
+  private fun recommendedAutoRefreshIntervalMs(nowMs: Long): Long? {
+    val today = todayProvider()
+    val todayMatches = todayMatchesResult.value?.getOrNull()
+      ?: rawMatchesState.value?.takeIf { it.day == today }?.result?.getOrNull()
+      ?: emptyList()
+    val todayById = todayMatches.associateBy { it.id }
+    val liveNow = liveMatchesResult.value?.getOrNull().orEmpty()
+
+    val hasActiveLiveCarryover = liveNow.any { match ->
+      match.status == MatchStatus.LIVE &&
+        (todayById[match.id]?.status ?: MatchStatus.LIVE) == MatchStatus.LIVE
+    }
+    if (hasActiveLiveCarryover) return 45_000L
+
+    if (todayMatches.any { match ->
+        match.status == MatchStatus.LIVE ||
+          (match.status == MatchStatus.UPCOMING &&
+            match.epochMillis in (nowMs - 20 * 60_000L)..(nowMs + 1_200_000L))
+      }
+    ) {
+      return 45_000L
+    }
+
+    val hasSuspendedCarryover = liveNow.any { match ->
+      match.status == MatchStatus.SUSPENDED &&
+        (todayById[match.id]?.status ?: MatchStatus.SUSPENDED) == MatchStatus.SUSPENDED
+    }
+    if (hasSuspendedCarryover || todayMatches.any { match ->
+        match.status == MatchStatus.SUSPENDED ||
+          (match.status == MatchStatus.UPCOMING &&
+            match.epochMillis in (nowMs - 3 * 3_600_000L) until (nowMs - 20 * 60_000L))
+      }
+    ) {
+      return 60_000L
+    }
+
+    if (todayMatches.any { match ->
+        match.status == MatchStatus.POSTPONED ||
+          match.status == MatchStatus.ABANDONED ||
+          (match.status == MatchStatus.UPCOMING &&
+            match.epochMillis in (nowMs - 8 * 3_600_000L) until (nowMs - 3 * 3_600_000L))
+      }
+    ) {
+      return 4 * 60_000L
+    }
+
+    return null
+  }
+
+  private fun hasActiveOrImminentTodayOrLive(nowMs: Long): Boolean {
+    val interval = recommendedAutoRefreshIntervalMs(nowMs)
+    return interval == 45_000L || interval == 60_000L
+  }
+
+  private fun adjustLiveAutoRefreshLoopIfNeeded(nowMs: Long = repository.currentTimeMillis()) {
+    val target = recommendedAutoRefreshIntervalMs(nowMs)
+    if (target != null && (liveAutoLoopJob?.isActive != true || (currentLoopIntervalMs > 0L && target < currentLoopIntervalMs))) {
+      startLiveAutoRefreshLoop()
+    }
+  }
+
   private fun startLiveAutoRefreshLoop() {
-    viewModelScope.launch {
+    liveAutoLoopJob?.cancel()
+    liveAutoLoopJob = viewModelScope.launch {
       while (isActive) {
-        delay(45_000L)
+        val nextInterval = recommendedAutoRefreshIntervalMs(repository.currentTimeMillis()) ?: 45_000L
+        currentLoopIntervalMs = nextInterval
+        delay(nextInterval)
+        if (!isForegroundActive.value) continue
         if (!hasOpenedOnline.value || connectivityObserver?.isOnline() == false) continue
-        val today = MatchDay.today()
-        val matches = todayMatchesResult.value?.getOrNull().orEmpty()
-        val liveNow = liveMatchesResult.value?.getOrNull().orEmpty()
-        val nowMs = System.currentTimeMillis()
-        val hasActiveOrImminent = liveNow.isNotEmpty() || matches.any {
-          it.status == MatchStatus.LIVE ||
-            (it.status == MatchStatus.UPCOMING &&
-              it.epochMillis in (nowMs - 600_000L)..(nowMs + 1_200_000L))
+        if (refreshLiveTodayJob?.isActive == true) continue
+        val today = todayProvider()
+        if (handleDayRolloverIfNeeded(today)) {
+          refreshTodayAndLiveSchedule(
+            forceRefresh = true,
+            showScheduleSpinner = false,
+            showLiveSpinner = false,
+          )
+          continue
         }
-        if (hasActiveOrImminent) {
-          val liveRes = repository.getLiveMatches(forceRefresh = true, referenceToday = today)
-          if (liveRes.isSuccess) {
-            liveMatchesResult.value = liveRes
-          }
-          val result = repository.refreshLiveMatches(day = today)
-          if (result.isSuccess) {
-            todayMatchesResult.value = result
-            if (selectedDate.value == today) {
-              rawMatchesState.value = DayMatchesPayload(today, result)
-            }
-          }
-        }
+        val nowMs = repository.currentTimeMillis()
+        val requiredInterval = recommendedAutoRefreshIntervalMs(nowMs) ?: continue
+        val minElapsed = (requiredInterval - 10_000L).coerceAtLeast(35_000L)
+        val elapsedSinceSync = nowMs - lastLiveSyncAtMs
+        if (lastLiveSyncAtMs > 0L && elapsedSinceSync in 0L until minElapsed) continue
+        refreshTodayAndLiveSchedule(
+          forceRefresh = true,
+          showScheduleSpinner = false,
+          showLiveSpinner = false,
+        )
       }
     }
   }

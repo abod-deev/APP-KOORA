@@ -746,6 +746,65 @@ private fun MatchScoreCenter(
           color = tokens.upcomingAccent,
         )
       }
+
+      MatchStatus.CANCELED -> {
+        Text(
+          text = stringResource(R.string.status_canceled),
+          style = MaterialTheme.typography.labelMedium,
+          color = tokens.liveAccent,
+        )
+      }
+
+      MatchStatus.SUSPENDED,
+      MatchStatus.ABANDONED,
+      MatchStatus.UNKNOWN -> {
+        val homeScore = match.homeTeam.score
+        val awayScore = match.awayTeam.score
+        if (homeScore != null && awayScore != null) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            Text(
+              text = homeScore.toString(),
+              style = MaterialTheme.typography.titleMedium.tabularNumeric().copy(
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+              ),
+              color = tokens.textSecondary,
+            )
+            Text(
+              text = "-",
+              style = MaterialTheme.typography.bodyMedium.tabularNumeric(),
+              color = tokens.textTertiary,
+            )
+            Text(
+              text = awayScore.toString(),
+              style = MaterialTheme.typography.titleMedium.tabularNumeric().copy(
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+              ),
+              color = tokens.textSecondary,
+            )
+          }
+          Spacer(modifier = Modifier.height(2.dp))
+        }
+        val statusRes = when (match.status) {
+          MatchStatus.ABANDONED -> R.string.status_abandoned
+          MatchStatus.UNKNOWN -> R.string.status_unknown
+          else -> R.string.status_suspended
+        }
+        val statusColor = when (match.status) {
+          MatchStatus.ABANDONED -> tokens.liveAccent
+          MatchStatus.UNKNOWN -> tokens.textSecondary
+          else -> tokens.upcomingAccent
+        }
+        Text(
+          text = stringResource(statusRes),
+          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+          color = statusColor,
+        )
+      }
     }
   }
 }
