@@ -46,30 +46,43 @@ class AndroidConnectivityObserver(
     return hasInternet && notSuspended && validated
   }
 
+  private val callbackLock = Any()
+  private val listeners = LinkedHashSet<(Boolean) -> Unit>()
+  private var activeCallback: ConnectivityManager.NetworkCallback? = null
+  private var isRegistering = false
+
   override fun observeIsOnline(): Flow<Boolean> = callbackFlow {
-    val cm = connectivityManager
+    val listener: (Boolean) -> Unit = { online -> trySend(online) }
     trySend(isOnline())
+    val cm = connectivityManager
     if (cm == null) {
       close()
       return@callbackFlow
     }
 
-    val callback = object : ConnectivityManager.NetworkCallback() {
+    registerListener(cm, listener)
+    awaitClose {
+      unregisterListener(cm, listener)
+    }
+  }.distinctUntilChanged()
+
+  private fun createCallback(cm: ConnectivityManager): ConnectivityManager.NetworkCallback {
+    return object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
-        trySend(isOnline())
+        dispatch(isOnline())
       }
 
       override fun onLost(network: Network) {
         val active = runCatching { cm.activeNetwork }.getOrNull()
         if (active == null || active == network) {
-          trySend(false)
+          dispatch(false)
         } else {
-          trySend(isOnline())
+          dispatch(isOnline())
         }
       }
 
       override fun onUnavailable() {
-        trySend(false)
+        dispatch(false)
       }
 
       override fun onCapabilitiesChanged(
@@ -78,22 +91,66 @@ class AndroidConnectivityObserver(
       ) {
         val active = runCatching { cm.activeNetwork }.getOrNull()
         if (active == null || active == network) {
-          trySend(hasUsableInternet(networkCapabilities))
+          dispatch(hasUsableInternet(networkCapabilities))
         } else {
-          trySend(isOnline())
+          dispatch(isOnline())
         }
       }
     }
+  }
 
-    val registered = runCatching {
-      cm.registerDefaultNetworkCallback(callback)
-      true
-    }.getOrDefault(false)
-
-    awaitClose {
-      if (registered) {
-        runCatching { cm.unregisterNetworkCallback(callback) }
+  private fun registerListener(cm: ConnectivityManager, listener: (Boolean) -> Unit) {
+    val callbackToRegister = synchronized(callbackLock) {
+      listeners.add(listener)
+      if (activeCallback == null && !isRegistering) {
+        isRegistering = true
+        createCallback(cm)
+      } else {
+        null
       }
     }
-  }.distinctUntilChanged()
+    if (callbackToRegister != null) {
+      val registered = runCatching {
+        cm.registerDefaultNetworkCallback(callbackToRegister)
+        true
+      }.getOrDefault(false)
+      val shouldUnregisterNow = synchronized(callbackLock) {
+        isRegistering = false
+        if (!registered) {
+          false
+        } else if (listeners.isEmpty()) {
+          true
+        } else {
+          activeCallback = callbackToRegister
+          false
+        }
+      }
+      if (shouldUnregisterNow) {
+        runCatching { cm.unregisterNetworkCallback(callbackToRegister) }
+      } else if (registered) {
+        dispatch(isOnline())
+      }
+    }
+  }
+
+  private fun unregisterListener(cm: ConnectivityManager, listener: (Boolean) -> Unit) {
+    val callbackToUnregister = synchronized(callbackLock) {
+      listeners.remove(listener)
+      if (listeners.isEmpty()) {
+        val cb = activeCallback
+        activeCallback = null
+        cb
+      } else {
+        null
+      }
+    }
+    if (callbackToUnregister != null) {
+      runCatching { cm.unregisterNetworkCallback(callbackToUnregister) }
+    }
+  }
+
+  private fun dispatch(online: Boolean) {
+    val snapshot = synchronized(callbackLock) { listeners.toList() }
+    snapshot.forEach { it(online) }
+  }
 }

@@ -248,9 +248,10 @@ object MalaebImageLoader {
   private fun ensureNetworkMonitor(appContext: Context) {
     if (!networkMonitorRegistered.compareAndSet(false, true)) return
     wasValidatedOnline.set(isNetworkValidated(appContext))
+    var registered = false
     runCatching {
       val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        ?: return
+        ?: return@runCatching
       cm.registerDefaultNetworkCallback(
         object : ConnectivityManager.NetworkCallback() {
           private fun handleNetworkState(onlineNow: Boolean) {
@@ -292,6 +293,10 @@ object MalaebImageLoader {
           }
         },
       )
+      registered = true
+    }
+    if (!registered) {
+      networkMonitorRegistered.set(false)
     }
   }
 

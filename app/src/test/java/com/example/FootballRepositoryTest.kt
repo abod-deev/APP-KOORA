@@ -6703,4 +6703,315 @@ class FootballRepositoryTest {
     assertFalse("dateCache freshness must not advance on full outage", repo.isDateCacheFresh(today, nowMs = nowMs))
     assertFalse("live cache freshness must not advance on full outage", repo.isLiveCacheFresh(nowMs = nowMs))
   }
+
+  @Test
+  fun `getMatchesForDate forceRefresh failure semantics preserve cache and distinguish true vs false`() = runTest {
+    val today = MatchDay(2026, 12, 25)
+    var failNetwork = false
+    var score = "1"
+    var nowMs = 10_000L
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String): retrofit2.Response<EspnScoreboardResponse> {
+        if (failNetwork) throw IOException("scoreboard unavailable")
+        return retrofitRawResponse(
+          body = buildScoreboardEvent(
+            eventId = "ev_h2_date",
+            homeScore = score,
+            awayScore = "0",
+            state = "in",
+            statusName = "STATUS_FIRST_HALF",
+            displayClock = "25'",
+            clock = 1500.0,
+            leagueSlug = "eng.1",
+            leagueName = "Premier League",
+            leagueId = "23",
+          ),
+          networkCode = 200,
+          networkTs = nowMs,
+        )
+      }
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+
+    // 1. Failure without cache returns Result.failure for both forceRefresh=true and false
+    failNetwork = true
+    assertTrue(repo.getMatchesForDate(today, forceRefresh = false).isFailure)
+    assertTrue(repo.getMatchesForDate(today, forceRefresh = true).isFailure)
+
+    // 2. Refresh success populates cache
+    failNetwork = false
+    val initial = repo.getMatchesForDate(today, forceRefresh = true).getOrThrow()
+    assertEquals(1, initial.single().homeTeam.score)
+
+    // 3. Failure WITH cache: forceRefresh=true MUST return Result.failure and keep cache intact
+    failNetwork = true
+    nowMs = 120_000L
+    val forcedFailure = repo.getMatchesForDate(today, forceRefresh = true)
+    assertTrue("forceRefresh=true failure must not fake Result.success(cached)", forcedFailure.isFailure)
+    assertEquals(1, repo.getCachedMatchesForDate(today)?.single()?.homeTeam?.score)
+    assertFalse("cache freshness must not advance on failure", repo.isDateCacheFresh(today, nowMs = nowMs))
+
+    // 4. Failure WITH cache: forceRefresh=false keeps fallback-to-cache behavior
+    val fallbackResult = repo.getMatchesForDate(today, forceRefresh = false)
+    assertTrue("forceRefresh=false should fall back to cached matches", fallbackResult.isSuccess)
+    assertEquals(1, fallbackResult.getOrThrow().single().homeTeam.score)
+
+    // 5. Subsequent forceRefresh=true recovery updates cache
+    failNetwork = false
+    score = "2"
+    nowMs = 130_000L
+    val recovered = repo.getMatchesForDate(today, forceRefresh = true).getOrThrow()
+    assertEquals(2, recovered.single().homeTeam.score)
+  }
+
+  @Test
+  fun `getLeagueStandings forceRefresh failure semantics preserve cache and keep HTTP 400 and 404 empty state`() = runTest {
+    var mode = "ok"
+    var points = 40.0
+    var nowMs = 10_000L
+
+    val api = object : EspnSoccerApi {
+      override suspend fun getScoreboard(league: String, dates: String) = EspnScoreboardResponse()
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) = EspnScoreboardResponse()
+      override suspend fun getMatchSummary(league: String, eventId: String) = EspnMatchSummaryResponse()
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) = EspnTeamScheduleResponse()
+      override suspend fun getLeagueStandings(league: String): EspnStandingsResponse {
+        return when (mode) {
+          "io_error" -> throw IOException("standings timeout")
+          "http_500" -> throw HttpException(
+            retrofit2.Response.error<EspnStandingsResponse>(500, "err".toResponseBody("text/plain".toMediaType())),
+          )
+          "http_404" -> throw HttpException(
+            retrofit2.Response.error<EspnStandingsResponse>(404, "not found".toResponseBody("text/plain".toMediaType())),
+          )
+          "http_400" -> throw HttpException(
+            retrofit2.Response.error<EspnStandingsResponse>(400, "bad req".toResponseBody("text/plain".toMediaType())),
+          )
+          else -> EspnStandingsResponse(
+            name = "LaLiga",
+            children = listOf(
+              EspnStandingsChildDto(
+                name = "Table",
+                standings = EspnStandingsTableDto(
+                  entries = listOf(
+                    EspnStandingsEntryDto(
+                      team = EspnTeamDto(id = "86", displayName = "Real Madrid"),
+                      stats = listOf(
+                        EspnStandingsStatDto(name = "rank", value = 1.0),
+                        EspnStandingsStatDto(name = "points", value = points),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          )
+        }
+      }
+    }
+
+    val repo = FootballRepository(api = api, scores365Api = null, rawApi = null, clock = { nowMs })
+
+    // 1. Failure without cache
+    mode = "io_error"
+    assertTrue(repo.getLeagueStandings("esp.1", forceRefresh = false).isFailure)
+    assertTrue(repo.getLeagueStandings("esp.1", forceRefresh = true).isFailure)
+
+    // 2. HTTP 400 and 404 return clean empty Result.success
+    mode = "http_404"
+    val empty404 = repo.getLeagueStandings("esp.1", forceRefresh = true)
+    assertTrue(empty404.isSuccess)
+    assertTrue(empty404.getOrThrow().groups.isEmpty())
+
+    mode = "http_400"
+    val empty400 = repo.getLeagueStandings("esp.1", forceRefresh = true)
+    assertTrue(empty400.isSuccess)
+    assertTrue(empty400.getOrThrow().groups.isEmpty())
+
+    // 3. Refresh success populates cache
+    mode = "ok"
+    val initial = repo.getLeagueStandings("esp.1", forceRefresh = true).getOrThrow()
+    assertEquals(40, initial.groups.single().entries.single().points)
+
+    // 4. IO failure WITH cache: forceRefresh=true fails & keeps cache; forceRefresh=false returns cache
+    mode = "io_error"
+    nowMs = 600_000L
+    assertTrue(repo.getLeagueStandings("esp.1", forceRefresh = true).isFailure)
+    assertEquals(40, repo.getCachedLeagueStandings("esp.1")?.groups?.single()?.entries?.single()?.points)
+    val ioFallback = repo.getLeagueStandings("esp.1", forceRefresh = false)
+    assertTrue(ioFallback.isSuccess)
+    assertEquals(40, ioFallback.getOrThrow().groups.single().entries.single().points)
+
+    // 5. HTTP 500 WITH cache: forceRefresh=true fails & keeps cache; forceRefresh=false returns cache
+    mode = "http_500"
+    assertTrue(repo.getLeagueStandings("esp.1", forceRefresh = true).isFailure)
+    assertEquals(40, repo.getCachedLeagueStandings("esp.1")?.groups?.single()?.entries?.single()?.points)
+    val http500Fallback = repo.getLeagueStandings("esp.1", forceRefresh = false)
+    assertTrue(http500Fallback.isSuccess)
+    assertEquals(40, http500Fallback.getOrThrow().groups.single().entries.single().points)
+
+    // 6. Recovery updates cache
+    mode = "ok"
+    points = 43.0
+    nowMs = 610_000L
+    val recovered = repo.getLeagueStandings("esp.1", forceRefresh = true).getOrThrow()
+    assertEquals(43, recovered.groups.single().entries.single().points)
+  }
+
+  @Test
+  fun `getTeamSeasonMatches forceRefresh failure semantics preserve cache and distinguish true vs false`() = runTest {
+    var failNetwork = false
+    var homeScore = 2
+    var nowMs = 10_000L
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getLeagueScoreboard(league: String, dates: String?, limit: Int?) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?): retrofit2.Response<EspnTeamScheduleResponse> {
+        if (failNetwork) throw IOException("team schedule unavailable")
+        if (league != "all" || fixture == true) return retrofit2.Response.success(EspnTeamScheduleResponse())
+        return retrofitRawResponse(
+          body = EspnTeamScheduleResponse(
+            events = listOf(
+              EspnTeamScheduleEventDto(
+                id = "m_h2_team",
+                date = "2026-12-25T19:00Z",
+                league = EspnLeagueDto(id = "740", name = "LaLiga", slug = "esp.1"),
+                competitions = listOf(
+                  EspnTeamScheduleCompetitionDto(
+                    id = "m_h2_team",
+                    status = EspnStatusDto(type = EspnStatusTypeDto(state = "post", completed = true)),
+                    competitors = listOf(
+                      EspnTeamScheduleCompetitorDto(homeAway = "home", score = EspnScheduleScoreDto(homeScore), team = EspnTeamDto(id = "86", displayName = "Real Madrid")),
+                      EspnTeamScheduleCompetitorDto(homeAway = "away", score = EspnScheduleScoreDto(1), team = EspnTeamDto(id = "83", displayName = "Barcelona")),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          networkCode = 200,
+          networkTs = nowMs,
+        )
+      }
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+
+    // 1. Failure without cache
+    failNetwork = true
+    assertTrue(repo.getTeamSeasonMatches("86", hintLeagueSlug = "esp.1", forceRefresh = false).isFailure)
+    assertTrue(repo.getTeamSeasonMatches("86", hintLeagueSlug = "esp.1", forceRefresh = true).isFailure)
+
+    // 2. Refresh success populates cache
+    failNetwork = false
+    val initial = repo.getTeamSeasonMatches("86", hintLeagueSlug = "esp.1", forceRefresh = true).getOrThrow()
+    assertEquals(2, initial.matches.single().homeTeam.score)
+
+    // 3. Failure WITH cache: forceRefresh=true fails & keeps cache; forceRefresh=false falls back to cache
+    failNetwork = true
+    nowMs = 600_000L
+    val forcedFailure = repo.getTeamSeasonMatches("86", hintLeagueSlug = "esp.1", forceRefresh = true)
+    assertTrue("forceRefresh=true failure must not fake Result.success(cached)", forcedFailure.isFailure)
+    assertEquals(2, repo.getCachedTeamSeason("86")?.matches?.single()?.homeTeam?.score)
+
+    val fallbackResult = repo.getTeamSeasonMatches("86", hintLeagueSlug = "esp.1", forceRefresh = false)
+    assertTrue("forceRefresh=false should fall back to cached team schedule", fallbackResult.isSuccess)
+    assertEquals(2, fallbackResult.getOrThrow().matches.single().homeTeam.score)
+
+    // 4. Recovery updates cache
+    failNetwork = false
+    homeScore = 3
+    nowMs = 610_000L
+    val recovered = repo.getTeamSeasonMatches("86", hintLeagueSlug = "esp.1", forceRefresh = true).getOrThrow()
+    assertEquals(3, recovered.matches.single().homeTeam.score)
+  }
+
+  @Test
+  fun `getLeagueSeasonMatches forceRefresh failure semantics preserve cache and distinguish true vs false`() = runTest {
+    var failNetwork = false
+    var homeScore = "1"
+    var nowMs = 10_000L
+
+    val rawApi = object : com.example.data.remote.EspnSoccerRawApi {
+      override suspend fun getScoreboard(league: String, dates: String) =
+        retrofit2.Response.success(EspnScoreboardResponse())
+      override suspend fun getMatchSummary(league: String, eventId: String) =
+        retrofit2.Response.success(EspnMatchSummaryResponse())
+      override suspend fun getTeamSchedule(league: String, teamId: String, fixture: Boolean?) =
+        retrofit2.Response.success(EspnTeamScheduleResponse())
+      override suspend fun getLeagueStandings(league: String) =
+        retrofit2.Response.success(EspnStandingsResponse())
+      override suspend fun getLeagueScoreboard(
+        league: String,
+        dates: String?,
+        limit: Int?,
+      ): retrofit2.Response<EspnScoreboardResponse> {
+        if (failNetwork) throw IOException("league season unavailable")
+        if (dates != null) return retrofit2.Response.success(EspnScoreboardResponse())
+        return retrofitRawResponse(
+          body = buildScoreboardEvent(
+            eventId = "ev_h2_league",
+            homeScore = homeScore,
+            awayScore = "0",
+            state = "in",
+            statusName = "STATUS_FIRST_HALF",
+            displayClock = "30'",
+            clock = 1800.0,
+            leagueSlug = "eng.1",
+            leagueName = "Premier League",
+            leagueId = "23",
+          ),
+          networkCode = 200,
+          networkTs = nowMs,
+        )
+      }
+    }
+
+    val repo = FootballRepository(api = FakeEspnSoccerApi(), scores365Api = null, rawApi = rawApi, clock = { nowMs })
+
+    // 1. Failure without cache
+    failNetwork = true
+    assertTrue(repo.getLeagueSeasonMatches("eng.1", forceRefresh = false).isFailure)
+    assertTrue(repo.getLeagueSeasonMatches("eng.1", forceRefresh = true).isFailure)
+
+    // 2. Refresh success populates cache
+    failNetwork = false
+    val initial = repo.getLeagueSeasonMatches("eng.1", forceRefresh = true).getOrThrow()
+    assertEquals(1, initial.matches.single().homeTeam.score)
+
+    // 3. Failure WITH cache: forceRefresh=true fails & keeps cache; forceRefresh=false falls back to cache
+    failNetwork = true
+    nowMs = 600_000L
+    val forcedFailure = repo.getLeagueSeasonMatches("eng.1", forceRefresh = true)
+    assertTrue("forceRefresh=true failure must not fake Result.success(cached)", forcedFailure.isFailure)
+    assertEquals(1, repo.getCachedLeagueSeason("eng.1")?.matches?.single()?.homeTeam?.score)
+
+    val fallbackResult = repo.getLeagueSeasonMatches("eng.1", forceRefresh = false)
+    assertTrue("forceRefresh=false should fall back to cached league schedule", fallbackResult.isSuccess)
+    assertEquals(1, fallbackResult.getOrThrow().matches.single().homeTeam.score)
+
+    // 4. Recovery updates cache
+    failNetwork = false
+    homeScore = "4"
+    nowMs = 610_000L
+    val recovered = repo.getLeagueSeasonMatches("eng.1", forceRefresh = true).getOrThrow()
+    assertEquals(4, recovered.matches.single().homeTeam.score)
+  }
 }

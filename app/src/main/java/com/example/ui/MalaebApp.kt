@@ -49,6 +49,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -74,8 +75,11 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -330,39 +334,41 @@ fun MalaebApp(
           ) {
             val leagueSelection = activeLeagueSelection
             if (leagueSelection != null) {
-              val leagueVm: LeagueMatchesViewModel = viewModel(
-                key = "league_${leagueSelection.leagueSlug}",
-                factory = LeagueMatchesViewModel.Factory(
-                  repository = repository,
-                  leagueSlug = leagueSelection.leagueSlug,
-                  leagueName = leagueSelection.leagueName,
-                  leagueLogoUrl = leagueSelection.leagueLogoUrl,
-                ),
-              )
-              val leagueState by leagueVm.screenState.collectAsStateWithLifecycle()
-              LeagueMatchesScreen(
-                state = leagueState,
-                selectedMatchId = screenState.selectedMatch?.id,
-                favoriteTeamIds = screenState.favoriteTeamIds,
-                onBack = { activeLeagueSelection = null },
-                onRefresh = leagueVm::refresh,
-                onSelectSection = leagueVm::selectSection,
-                onRetryStandings = leagueVm::retryStandings,
-                onSelectFilter = leagueVm::selectFilter,
-                onSearchQueryChange = leagueVm::updateSearchQuery,
-                onMatchClick = { match ->
-                  activeTeamSelection = null
-                  matchesViewModel.selectMatchForDetail(match)
-                },
-                onTeamClick = { teamId, teamName, teamLogoUrl, leagueSlug ->
-                  activeTeamSelection = TeamMatchesRoute(
-                    teamId = teamId,
-                    teamName = teamName,
-                    teamLogoUrl = teamLogoUrl,
-                    leagueSlug = leagueSlug,
-                  )
-                },
-              )
+              ScopedPaneViewModelStoreOwner(key = "league_${leagueSelection.leagueSlug}") {
+                val leagueVm: LeagueMatchesViewModel = viewModel(
+                  key = "league_${leagueSelection.leagueSlug}",
+                  factory = LeagueMatchesViewModel.Factory(
+                    repository = repository,
+                    leagueSlug = leagueSelection.leagueSlug,
+                    leagueName = leagueSelection.leagueName,
+                    leagueLogoUrl = leagueSelection.leagueLogoUrl,
+                  ),
+                )
+                val leagueState by leagueVm.screenState.collectAsStateWithLifecycle()
+                LeagueMatchesScreen(
+                  state = leagueState,
+                  selectedMatchId = screenState.selectedMatch?.id,
+                  favoriteTeamIds = screenState.favoriteTeamIds,
+                  onBack = { activeLeagueSelection = null },
+                  onRefresh = leagueVm::refresh,
+                  onSelectSection = leagueVm::selectSection,
+                  onRetryStandings = leagueVm::retryStandings,
+                  onSelectFilter = leagueVm::selectFilter,
+                  onSearchQueryChange = leagueVm::updateSearchQuery,
+                  onMatchClick = { match ->
+                    activeTeamSelection = null
+                    matchesViewModel.selectMatchForDetail(match)
+                  },
+                  onTeamClick = { teamId, teamName, teamLogoUrl, leagueSlug ->
+                    activeTeamSelection = TeamMatchesRoute(
+                      teamId = teamId,
+                      teamName = teamName,
+                      teamLogoUrl = teamLogoUrl,
+                      leagueSlug = leagueSlug,
+                    )
+                  },
+                )
+              }
             } else if (showLivePane) {
               LiveMatchesScreen(
                 state = screenState,
@@ -454,89 +460,93 @@ fun MalaebApp(
             val teamSelection = activeTeamSelection
             val activeMatch = screenState.selectedMatch
             if (teamSelection != null) {
-              val teamVm: TeamMatchesViewModel = viewModel(
-                key = "team_${teamSelection.teamId}",
-                factory = TeamMatchesViewModel.Factory(
-                  repository = repository,
-                  teamId = teamSelection.teamId,
-                  teamArabicName = teamSelection.teamName,
-                  teamLogoUrl = teamSelection.teamLogoUrl,
-                  hintLeagueSlug = teamSelection.leagueSlug,
-                ),
-              )
-              val teamState by teamVm.screenState.collectAsStateWithLifecycle()
-              TeamMatchesScreen(
-                state = teamState,
-                selectedMatchId = screenState.selectedMatch?.id,
-                favoriteTeamIds = screenState.favoriteTeamIds,
-                onToggleFavoriteTeam = matchesViewModel::toggleFavoriteTeam,
-                onBack = { activeTeamSelection = null },
-                onRefresh = teamVm::refresh,
-                onSelectFilter = teamVm::selectFilter,
-                onSelectCompetition = teamVm::selectCompetition,
-                onSearchQueryChange = teamVm::updateSearchQuery,
-                onMatchClick = { match ->
-                  activeTeamSelection = null
-                  matchesViewModel.selectMatchForDetail(match)
-                },
-              )
+              ScopedPaneViewModelStoreOwner(key = "team_${teamSelection.teamId}") {
+                val teamVm: TeamMatchesViewModel = viewModel(
+                  key = "team_${teamSelection.teamId}",
+                  factory = TeamMatchesViewModel.Factory(
+                    repository = repository,
+                    teamId = teamSelection.teamId,
+                    teamArabicName = teamSelection.teamName,
+                    teamLogoUrl = teamSelection.teamLogoUrl,
+                    hintLeagueSlug = teamSelection.leagueSlug,
+                  ),
+                )
+                val teamState by teamVm.screenState.collectAsStateWithLifecycle()
+                TeamMatchesScreen(
+                  state = teamState,
+                  selectedMatchId = screenState.selectedMatch?.id,
+                  favoriteTeamIds = screenState.favoriteTeamIds,
+                  onToggleFavoriteTeam = matchesViewModel::toggleFavoriteTeam,
+                  onBack = { activeTeamSelection = null },
+                  onRefresh = teamVm::refresh,
+                  onSelectFilter = teamVm::selectFilter,
+                  onSelectCompetition = teamVm::selectCompetition,
+                  onSearchQueryChange = teamVm::updateSearchQuery,
+                  onMatchClick = { match ->
+                    activeTeamSelection = null
+                    matchesViewModel.selectMatchForDetail(match)
+                  },
+                )
+              }
             } else if (activeMatch != null) {
-              val detailViewModel: MatchDetailViewModel = viewModel(
-                key = "detail_${activeMatch.id}",
-                factory = MatchDetailViewModel.Factory(
-                  repository = repository,
-                  leagueSlug = activeMatch.leagueSlug,
-                  eventId = activeMatch.id,
-                  connectivityObserver = connectivityObserver,
-                ),
-              )
-              val paneLifecycleOwner = LocalLifecycleOwner.current
-              DisposableEffect(paneLifecycleOwner, detailViewModel) {
-                val observer = LifecycleEventObserver { _, event ->
-                  when (event) {
-                    Lifecycle.Event.ON_START -> detailViewModel.setActiveForAutoRefresh(true)
-                    Lifecycle.Event.ON_STOP -> detailViewModel.setActiveForAutoRefresh(false)
-                    else -> Unit
+              ScopedPaneViewModelStoreOwner(key = "detail_${activeMatch.id}") {
+                val detailViewModel: MatchDetailViewModel = viewModel(
+                  key = "detail_${activeMatch.id}",
+                  factory = MatchDetailViewModel.Factory(
+                    repository = repository,
+                    leagueSlug = activeMatch.leagueSlug,
+                    eventId = activeMatch.id,
+                    connectivityObserver = connectivityObserver,
+                  ),
+                )
+                val paneLifecycleOwner = LocalLifecycleOwner.current
+                DisposableEffect(paneLifecycleOwner, detailViewModel) {
+                  val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                      Lifecycle.Event.ON_START -> detailViewModel.setActiveForAutoRefresh(true)
+                      Lifecycle.Event.ON_STOP -> detailViewModel.setActiveForAutoRefresh(false)
+                      else -> Unit
+                    }
+                  }
+                  detailViewModel.setActiveForAutoRefresh(
+                    paneLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
+                  )
+                  paneLifecycleOwner.lifecycle.addObserver(observer)
+                  onDispose {
+                    paneLifecycleOwner.lifecycle.removeObserver(observer)
+                    detailViewModel.setActiveForAutoRefresh(false)
                   }
                 }
-                detailViewModel.setActiveForAutoRefresh(
-                  paneLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
+                val detailState by detailViewModel.uiState.collectAsStateWithLifecycle()
+                val standingsState by detailViewModel.standingsState.collectAsStateWithLifecycle()
+                MatchDetailScreen(
+                  uiState = detailState,
+                  showBackButton = false,
+                  standingsState = standingsState,
+                  onLoadStandings = detailViewModel::loadStandingsIfNeeded,
+                  onRetryStandings = detailViewModel::retryStandings,
+                  favoriteTeamIds = screenState.favoriteTeamIds,
+                  onToggleFavoriteTeam = matchesViewModel::toggleFavoriteTeam,
+                  onTeamClick = { team, leagueSlug ->
+                    activeTeamSelection = TeamMatchesRoute(
+                      teamId = team.id,
+                      teamName = team.arabicName,
+                      teamLogoUrl = team.logoUrl,
+                      leagueSlug = leagueSlug,
+                    )
+                  },
+                  onLeagueClick = { slug, name, logo ->
+                    activeTeamSelection = null
+                    activeLeagueSelection = LeagueMatchesRoute(
+                      leagueSlug = slug,
+                      leagueName = name,
+                      leagueLogoUrl = logo,
+                    )
+                  },
+                  onBack = { matchesViewModel.selectMatchForDetail(null) },
+                  onRefresh = detailViewModel::refresh,
                 )
-                paneLifecycleOwner.lifecycle.addObserver(observer)
-                onDispose {
-                  paneLifecycleOwner.lifecycle.removeObserver(observer)
-                  detailViewModel.setActiveForAutoRefresh(false)
-                }
               }
-              val detailState by detailViewModel.uiState.collectAsStateWithLifecycle()
-              val standingsState by detailViewModel.standingsState.collectAsStateWithLifecycle()
-              MatchDetailScreen(
-                uiState = detailState,
-                showBackButton = false,
-                standingsState = standingsState,
-                onLoadStandings = detailViewModel::loadStandingsIfNeeded,
-                onRetryStandings = detailViewModel::retryStandings,
-                favoriteTeamIds = screenState.favoriteTeamIds,
-                onToggleFavoriteTeam = matchesViewModel::toggleFavoriteTeam,
-                onTeamClick = { team, leagueSlug ->
-                  activeTeamSelection = TeamMatchesRoute(
-                    teamId = team.id,
-                    teamName = team.arabicName,
-                    teamLogoUrl = team.logoUrl,
-                    leagueSlug = leagueSlug,
-                  )
-                },
-                onLeagueClick = { slug, name, logo ->
-                  activeTeamSelection = null
-                  activeLeagueSelection = LeagueMatchesRoute(
-                    leagueSlug = slug,
-                    leagueName = name,
-                    leagueLogoUrl = logo,
-                  )
-                },
-                onBack = { matchesViewModel.selectMatchForDetail(null) },
-                onRefresh = detailViewModel::refresh,
-              )
             } else {
               EmptyMatchSelectionPane()
             }
@@ -858,6 +868,26 @@ fun MalaebApp(
         SplashScreen()
       }
     }
+  }
+}
+
+@Composable
+internal fun ScopedPaneViewModelStoreOwner(
+  key: Any,
+  content: @Composable () -> Unit,
+) {
+  val owner = remember(key) {
+    object : ViewModelStoreOwner {
+      override val viewModelStore: ViewModelStore = ViewModelStore()
+    }
+  }
+  DisposableEffect(owner) {
+    onDispose {
+      owner.viewModelStore.clear()
+    }
+  }
+  CompositionLocalProvider(LocalViewModelStoreOwner provides owner) {
+    content()
   }
 }
 

@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,14 +80,16 @@ fun MatchDetailsInfoTab(
   val tokens = LocalMalaebColors.current
   val match = data.match
 
-  val formattedDate = if (match.epochMillis > 0L) {
-    val arabicLocale = Locale.forLanguageTag("ar")
-    val datePart = SimpleDateFormat("EEEE، d MMMM yyyy", arabicLocale).apply {
-      timeZone = MatchDay.MAKKAH_TIMEZONE
-    }.format(match.epochMillis)
-    "$datePart • ${match.kickoffTimeFormatted}"
-  } else {
-    match.kickoffTimeFormatted
+  val formattedDate = remember(match.epochMillis, match.kickoffTimeFormatted) {
+    if (match.epochMillis > 0L) {
+      val arabicLocale = Locale.forLanguageTag("ar")
+      val datePart = SimpleDateFormat("EEEE، d MMMM yyyy", arabicLocale).apply {
+        timeZone = MatchDay.MAKKAH_TIMEZONE
+      }.format(match.epochMillis)
+      "$datePart • ${match.kickoffTimeFormatted}"
+    } else {
+      match.kickoffTimeFormatted
+    }
   }
 
   val stadiumDisplay = listOfNotNull(

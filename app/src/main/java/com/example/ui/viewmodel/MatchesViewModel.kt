@@ -1311,6 +1311,7 @@ class MatchesViewModel(
     if (todayMatches.any { match ->
         match.status == MatchStatus.POSTPONED ||
           match.status == MatchStatus.ABANDONED ||
+          match.status == MatchStatus.UNKNOWN ||
           (match.status == MatchStatus.UPCOMING &&
             match.epochMillis in (nowMs - 8 * 3_600_000L) until (nowMs - 3 * 3_600_000L))
       }

@@ -672,6 +672,7 @@ class FootballRepository(
       Result.success(persistedMatches)
     } catch (e: Exception) {
       if (e is CancellationException) throw e
+      if (forceRefresh) return@withContext Result.failure(e)
       val fallback = getCachedMatchesForDate(day)
       if (fallback != null) Result.success(fallback) else Result.failure(e)
     }
@@ -1595,11 +1596,13 @@ class FootballRepository(
           )
           Result.success(emptyData)
         } else {
+          if (forceRefresh) return@runCoalesced Result.failure(e)
           val cached = getCachedLeagueStandings(effectiveSlug)
           if (cached != null) Result.success(cached) else Result.failure(e)
         }
       } catch (e: Exception) {
         if (e is CancellationException) throw e
+        if (forceRefresh) return@runCoalesced Result.failure(e)
         val cached = getCachedLeagueStandings(effectiveSlug)
         if (cached != null) Result.success(cached) else Result.failure(e)
       }
@@ -1853,6 +1856,7 @@ class FootballRepository(
         Result.success(schedule)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
+        if (forceRefresh) return@runCoalesced Result.failure(e)
         val cached = getCachedTeamSeason(cleanTeamId)
         if (cached != null) Result.success(cached) else Result.failure(e)
       }
@@ -2419,6 +2423,7 @@ class FootballRepository(
         Result.success(schedule)
       } catch (e: Exception) {
         if (e is CancellationException) throw e
+        if (forceRefresh) return@runCoalesced Result.failure(e)
         val cached = getCachedLeagueSeason(effectiveSlug)
         if (cached != null) Result.success(cached) else Result.failure(e)
       }
